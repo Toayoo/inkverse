@@ -1,0 +1,14 @@
+node_modules/
+.npm-cache/
+.tooling/
+dist/
+artifacts/
+build/
+Payload/
+*.ipa
+.vite/
+.DS_Store
+Thumbs.db
+test-results/
+playwright-report/
+*.log

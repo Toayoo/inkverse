@@ -1,0 +1,17 @@
+{
+  "appId": "com.inkverse.notes",
+  "appName": "墨界",
+  "webDir": "dist",
+  "backgroundColor": "#12151A",
+  "zoomEnabled": false,
+  "initialFocus": true,
+  "ios": {
+    "contentInset": "never",
+    "scrollEnabled": false,
+    "backgroundColor": "#12151A",
+    "zoomEnabled": false,
+    "preferredContentMode": "mobile",
+    "limitsNavigationsToAppBoundDomains": false,
+    "allowsLinkPreview": false
+  }
+}

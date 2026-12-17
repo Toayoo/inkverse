@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#12151A">
+  <meta name="description" content="墨界 Inkverse：为 iPad 打造的免费开源无限画布手写笔记应用，支持 Apple Pencil 压感、图层与离线使用。">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="墨界">
+  <meta name="format-detection" content="telephone=no">
+  <title>墨界 Inkverse</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="top-left">
+        <button id="btnLibrary" class="icon-btn" type="button" aria-label="打开笔记库" title="笔记库">
+          <svg class="icon"><use href="#i-library"></use></svg>
+        </button>
+        <div class="title-block">
+          <input id="noteTitle" type="text" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="笔记标题" placeholder="未命名笔记">
+          <span id="saveState" class="save-state" aria-live="polite"><i></i><span id="saveLabel">已保存</span></span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="btnUndo" class="icon-btn" type="button" aria-label="撤销" title="撤销 (⌘Z)">
+          <svg class="icon"><use href="#i-undo"></use></svg>
+        </button>
+        <button id="btnRedo" class="icon-btn" type="button" aria-label="重做" title="重做 (⇧⌘Z)">
+          <svg class="icon"><use href="#i-redo"></use></svg>
+        </button>
+        <span class="top-divider" aria-hidden="true"></span>
+        <button class="icon-btn labeled" type="button" data-open-tab="brush" aria-label="笔刷设置" title="笔刷设置">
+          <svg class="icon"><use href="#i-brush"></use></svg><span class="btn-label">笔刷</span>
+        </button>
+        <button class="icon-btn labeled" type="button" data-open-tab="layers" aria-label="图层" title="图层">
+          <svg class="icon"><use href="#i-layers"></use></svg><span class="btn-label">图层</span>
+        </button>
+        <button class="icon-btn labeled" type="button" data-open-tab="paper" aria-label="纸张" title="纸张背景">
+          <svg class="icon"><use href="#i-paper"></use></svg><span class="btn-label">纸张</span>
+        </button>
+        <button id="btnMobilePanel" class="icon-btn mobile-only" type="button" aria-label="打开工具面板" title="工具面板">
+          <svg class="icon"><use href="#i-sliders"></use></svg>
+        </button>
+        <button id="btnExport" class="icon-btn labeled" type="button" aria-label="导出与备份" title="导出与备份">
+          <svg class="icon"><use href="#i-export"></use></svg><span class="btn-label">导出</span>
+        </button>
+        <button class="icon-btn" type="button" data-open-tab="settings" aria-label="设置" title="设置">
+          <svg class="icon"><use href="#i-settings"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <main id="stage">
+      <canvas id="canvas" aria-label="无限画布"></canvas>
+
+      <div class="tool-rail glass" role="toolbar" aria-label="画笔工具">
+        <button class="tool-btn" type="button" data-tool="pen" aria-label="钢笔" title="钢笔 · 压感">
+          <svg class="icon"><use href="#i-pen"></use></svg>
+        </button>
+        <button class="tool-btn" type="button" data-tool="pencil" aria-label="铅笔" title="铅笔">
+          <svg class="icon"><use href="#i-pencil"></use></svg>
+        </button>
+        <button class="tool-btn" type="button" data-tool="marker" aria-label="马克笔" title="马克笔">
+          <svg class="icon"><use href="#i-marker"></use></svg>
+        </button>
+        <button class="tool-btn" type="button" data-tool="highlighter" aria-label="荧光笔" title="荧光笔">
+          <svg class="icon"><use href="#i-highlighter"></use></svg>
+        </button>
+        <button class="tool-btn" type="button" data-tool="eraser" aria-label="橡皮" title="橡皮 · 只擦当前图层">
+          <svg class="icon"><use href="#i-eraser"></use></svg>
+        </button>
+        <span class="rail-divider" aria-hidden="true"></span>
+        <button id="colorBtn" class="color-btn" type="button" aria-label="当前颜色，点按更换" title="颜色">
+          <span id="colorSwatch"></span>
+        </button>
+      </div>
+
+      <div class="zoom-cluster glass" role="group" aria-label="画布缩放">
+        <button id="zoomOut" type="button" aria-label="缩小" title="缩小">
+          <svg class="icon"><use href="#i-minus"></use></svg>
+        </button>
+        <button id="zoomLabel" type="button" class="zoom-label" title="缩放到 100%">100%</button>
+        <button id="zoomIn" type="button" aria-label="放大" title="放大">
+          <svg class="icon"><use href="#i-plus"></use></svg>
+        </button>
+        <span class="zoom-divider" aria-hidden="true"></span>
+        <button id="zoomFit" type="button" aria-label="适应全部内容" title="适应全部内容">
+          <svg class="icon"><use href="#i-fit"></use></svg>
+        </button>
+      </div>
+
+      <aside id="inspector" class="inspector glass" aria-label="属性面板" aria-hidden="true">
+        <div class="inspector-head">
+          <nav class="inspector-tabs" aria-label="面板切换">
+            <button type="button" data-tab="brush" class="tab-btn active">笔刷</button>
+            <button type="button" data-tab="color" class="tab-btn">颜色</button>
+            <button type="button" data-tab="layers" class="tab-btn">图层</button>
+            <button type="button" data-tab="paper" class="tab-btn">纸张</button>
+            <button type="button" data-tab="settings" class="tab-btn" aria-label="设置">
+              <svg class="icon"><use href="#i-settings"></use></svg>
+            </button>
+          </nav>
+          <button id="btnCloseInspector" class="icon-btn small" type="button" aria-label="关闭面板">
+            <svg class="icon"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+
+        <div class="inspector-body">
+          <section class="tab-panel active" data-panel="brush">
+            <div class="tool-card">
+              <div class="tool-card-icon"><svg class="icon"><use id="brushToolIcon" href="#i-pen"></use></svg></div>
+              <div>
+                <strong id="brushToolName">钢笔</strong>
+                <small id="brushToolDesc">压感钢笔，线条干净</small>
+              </div>
+            </div>
+            <div class="preview-box">
+              <canvas id="brushPreview" width="608" height="244"></canvas>
+            </div>
+            <label class="range-field">
+              <span class="range-label">大小 <b id="brushSizeValue">4</b></span>
+              <input id="brushSize" type="range" min="1" max="120" step="1" value="4">
+            </label>
+            <label class="range-field">
+              <span class="range-label">不透明度 <b id="brushOpacityValue">100%</b></span>
+              <input id="brushOpacity" type="range" min="2" max="100" step="1" value="100">
+            </label>
+            <label class="range-field">
+              <span class="range-label">平滑 <b id="brushSmoothingValue">35%</b></span>
+              <input id="brushSmoothing" type="range" min="0" max="100" step="1" value="35">
+            </label>
+            <p class="tip" id="brushPressureTip">压感已开启：力度会改变笔迹粗细，可在「设置」中关闭。</p>
+          </section>
+
+          <section class="tab-panel" data-panel="color">
+            <div class="color-current">
+              <label class="big-swatch-label" title="打开系统取色器">
+                <input id="colorPicker" type="color" aria-label="自定义颜色">
+                <span id="bigSwatch" class="big-swatch"></span>
+              </label>
+              <div class="color-meta">
+                <strong>当前颜色</strong>
+                <code id="colorHex">#23262D</code>
+                <small>点按色块打开系统取色器</small>
+              </div>
+            </div>
+            <div class="section-title">常用颜色</div>
+            <div id="palette" class="swatch-grid" role="group" aria-label="常用颜色"></div>
+            <div class="section-title">最近使用</div>
+            <div id="recentColors" class="swatch-grid" role="group" aria-label="最近使用的颜色"></div>
+            <p class="tip">荧光笔使用正片叠底混合，叠在文字上也不会挡住下面的笔迹。</p>
+          </section>
+
+          <section class="tab-panel" data-panel="layers">
+            <label class="range-field compact">
+              <span class="range-label">图层不透明度 <b id="layerOpacityValue">100%</b></span>
+              <input id="layerOpacity" type="range" min="0" max="100" step="1" value="100">
+            </label>
+            <div id="layerList" class="layer-list"></div>
+            <div class="layer-actions">
+              <button id="btnAddLayer" class="btn primary small" type="button">
+                <svg class="icon"><use href="#i-plus"></use></svg>新建图层
+              </button>
+              <button id="btnDupLayer" class="icon-btn small" type="button" aria-label="复制图层" title="复制图层">
+                <svg class="icon"><use href="#i-copy"></use></svg>
+              </button>
+              <button id="btnLayerUp" class="icon-btn small" type="button" aria-label="图层上移" title="图层上移">
+                <svg class="icon"><use href="#i-up"></use></svg>
+              </button>
+              <button id="btnLayerDown" class="icon-btn small" type="button" aria-label="图层下移" title="图层下移">
+                <svg class="icon"><use href="#i-down"></use></svg>
+              </button>
+              <button id="btnDeleteLayer" class="icon-btn small danger" type="button" aria-label="删除图层" title="删除图层">
+                <svg class="icon"><use href="#i-trash"></use></svg>
+              </button>
+            </div>
+            <p class="tip">上面的图层盖在下面的图层之上。橡皮只擦除当前图层，先选中要擦的图层。</p>
+          </section>
+
+          <section class="tab-panel" data-panel="paper">
+            <div id="paperOptions" class="paper-options" role="group" aria-label="纸张样式"></div>
+            <div class="color-fields">
+              <label class="color-field">
+                <span>纸张颜色</span>
+                <input id="paperColor" type="color" aria-label="纸张颜色">
+              </label>
+              <label class="color-field" id="gridColorField">
+                <span>网格颜色</span>
+                <input id="gridColor" type="color" aria-label="网格颜色">
+              </label>
+            </div>
+            <label class="range-field compact" id="spacingField">
+              <span class="range-label">网格间距 <b id="spacingValue">32</b></span>
+              <input id="paperSpacing" type="range" min="12" max="96" step="4" value="32">
+            </label>
+            <p class="tip">画布向四面八方无限延伸，纸张和网格会一直铺下去，没有页面边界。</p>
+          </section>
+
+          <section class="tab-panel" data-panel="settings">
+            <div class="setting-row">
+              <div>
+                <strong>单指绘画</strong>
+                <small>关闭时：单指拖动画布，双指缩放；开启后可以用一根手指书写，双指仍然可以导航。</small>
+              </div>
+              <button id="switchFingerDraw" class="switch" type="button" role="switch" aria-checked="false" aria-label="单指绘画"><span></span></button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Apple Pencil 压感</strong>
+                <small>关闭后，新画的笔迹使用固定粗细；已经画好的笔迹不会改变。</small>
+              </div>
+              <button id="switchPressure" class="switch" type="button" role="switch" aria-checked="true" aria-label="压感"><span></span></button>
+            </div>
+            <div class="install-tip">
+              <strong>把它装进 iPad</strong>
+              <p>在 Safari 中打开本页面，点分享按钮，选择「添加到主屏幕」。以后从主屏幕启动即可全屏使用，断网也能继续写。</p>
+            </div>
+            <div class="install-tip subtle">
+              <strong>数据在你自己的设备上</strong>
+              <p>笔记只保存在这个浏览器里，不会上传到任何服务器。清理 Safari 网站数据会删除笔记，请定期用「导出 → 备份笔记」保存文件。</p>
+            </div>
+            <button id="btnClearAll" class="btn danger wide" type="button">清除全部数据</button>
+            <p class="version">墨界 Inkverse v1.0.0 · MIT 开源</p>
+          </section>
+        </div>
+      </aside>
+
+      <div id="hintCard" class="hint-card glass hidden">
+        <div class="hint-head">
+          <img src="./icons/icon.svg" alt="" class="hint-logo">
+          <div>
+            <strong>欢迎来到墨界</strong>
+            <span>一支笔，一张没有边界的纸</span>
+          </div>
+        </div>
+        <ul>
+          <li><b>Apple Pencil</b> 直接书写，压感已开启</li>
+          <li><b>双指</b> 拖动平移、捏合缩放，画布无限延伸</li>
+          <li><b>右上角</b> 调节笔刷、颜色、图层与导出</li>
+        </ul>
+        <button id="dismissHint" class="btn primary small" type="button">开始书写</button>
+        <button id="closeHint" class="icon-btn small hint-close" type="button" aria-label="关闭提示">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+      <div id="cursorRing" class="cursor-ring" aria-hidden="true"></div>
+    </main>
+  </div>
+
+  <div id="libraryOverlay" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="libraryTitle">
+    <div class="library-sheet">
+      <header class="library-header">
+        <div class="library-brand">
+          <img src="./icons/icon.svg" alt="" class="brand-mark">
+          <div>
+            <h2 id="libraryTitle">我的笔记</h2>
+            <p id="librarySubtitle">无限画布 · 手写笔记</p>
+          </div>
+        </div>
+        <div class="library-actions">
+          <button id="btnNewNote" class="btn primary" type="button">
+            <svg class="icon"><use href="#i-plus"></use></svg>新建笔记
+          </button>
+          <button id="btnImportNote" class="btn ghost" type="button">
+            <svg class="icon"><use href="#i-import"></use></svg>导入备份
+          </button>
+          <button id="btnCloseLibrary" class="icon-btn" type="button" aria-label="关闭笔记库">
+            <svg class="icon"><use href="#i-close"></use></svg>
+          </button>
+        </div>
+      </header>
+      <div id="libraryGrid" class="library-grid"></div>
+      <div id="libraryEmpty" class="library-empty hidden">
+        <strong>还没有笔记</strong>
+        <p>点「新建笔记」开始第一张无限画布。</p>
+      </div>
+      <footer class="library-footer">
+        <span>所有内容只保存在本机</span>
+        <span class="footer-dot">·</span>
+        <span>建议定期导出备份</span>
+      </footer>
+    </div>
+  </div>
+
+  <div id="exportOverlay" class="overlay modal hidden" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
+    <div class="modal-card export-card">
+      <h3 id="exportTitle">导出与备份</h3>
+      <p class="modal-desc">把笔记分享出去，或者留一份属于自己的备份。</p>
+      <div class="export-list">
+        <button id="exportViewPng" class="export-item" type="button">
+          <span class="export-item-icon"><svg class="icon"><use href="#i-image"></use></svg></span>
+          <span><strong>当前视图 PNG</strong><small>导出屏幕上现在看到的画面</small></span>
+          <svg class="icon chevron"><use href="#i-chevron"></use></svg>
+        </button>
+        <button id="exportAllPng" class="export-item" type="button">
+          <span class="export-item-icon"><svg class="icon"><use href="#i-expand"></use></svg></span>
+          <span><strong>全部内容 PNG</strong><small>把所有画过的内容拼成一张大图</small></span>
+          <svg class="icon chevron"><use href="#i-chevron"></use></svg>
+        </button>
+        <button id="exportBackup" class="export-item" type="button">
+          <span class="export-item-icon"><svg class="icon"><use href="#i-file"></use></svg></span>
+          <span><strong>备份笔记文件</strong><small>可再次导入，保留全部笔迹与图层</small></span>
+          <svg class="icon chevron"><use href="#i-chevron"></use></svg>
+        </button>
+      </div>
+      <button id="closeExport" class="btn ghost wide" type="button">取消</button>
+    </div>
+  </div>
+
+  <div id="modalOverlay" class="overlay modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <h3 id="modalTitle"></h3>
+      <p id="modalMessage"></p>
+      <input id="modalInput" class="modal-input hidden" type="text" autocomplete="off" maxlength="80">
+      <div class="modal-actions">
+        <button id="modalCancel" class="btn ghost" type="button">取消</button>
+        <button id="modalConfirm" class="btn primary" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <input id="importFile" type="file" accept=".json,application/json" hidden>
+
+  <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-library" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v1"/></symbol>
+      <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0-6 6v1"/></symbol>
+      <symbol id="i-brush" viewBox="0 0 24 24"><path d="M14.5 4.5 19.5 9.5"/><path d="m4 20 6.5-1.5L20 9l-5-5L5.5 13.5 4 20Z"/><path d="m9.5 9.5 5 5"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></symbol>
+      <symbol id="i-paper" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/></symbol>
+      <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 16V3"/><path d="m7 8 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+      <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 3v13"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
+      <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 19l7-7 2 2-7 7-2-2Z"/><path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5Z"/><path d="m2 2 7.586 7.586"/><circle cx="11" cy="11" r="2"/></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3Z"/><path d="m15 5 4 4"/></symbol>
+      <symbol id="i-marker" viewBox="0 0 24 24"><path d="M15.5 3.5 20.5 8.5 10 19H5v-5L15.5 3.5Z"/><path d="m13 6 5 5"/><path d="M5 19h7"/></symbol>
+      <symbol id="i-highlighter" viewBox="0 0 24 24"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></symbol>
+      <symbol id="i-eraser" viewBox="0 0 24 24"><path d="m7 21-4.3-4.3a2 2 0 0 1 0-2.8L13.3 3.3a2 2 0 0 1 2.8 0l4.6 4.6a2 2 0 0 1 0 2.8L10 21"/><path d="m22 21-9-9"/><path d="M10 21H3"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+      <symbol id="i-fit" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a17.8 17.8 0 0 1-3.2 4.2"/><path d="M6.5 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7a9.8 9.8 0 0 0 4.2-.9"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="m19 6-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5M21 8V3h-5M3 16v5h5M16 21h5v-5"/><path d="m3 3 6 6M21 3l-6 6M3 21l6-6M21 21l-6-6"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h6"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></symbol>
+    </defs>
+  </svg>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
