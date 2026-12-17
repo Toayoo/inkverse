@@ -5,10 +5,23 @@
   <p>免费开源 · iPad 独立 App · 无限画布 · Apple Pencil 压感 · 多种底板</p>
 </div>
 
+<p align="center">
+  <a href="https://github.com/Toayoo/inkverse/releases/latest"><strong>⬇️ 下载 iPad App（未签名 IPA）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://toayoo.github.io/inkverse/">在线预览</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/Toayoo/inkverse">GitHub 仓库</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Toayoo/inkverse/actions/workflows/build-ios.yml"><img src="https://github.com/Toayoo/inkverse/actions/workflows/build-ios.yml/badge.svg" alt="Build unsigned IPA"></a>
+  <a href="https://github.com/Toayoo/inkverse/actions/workflows/pages.yml"><img src="https://github.com/Toayoo/inkverse/actions/workflows/pages.yml/badge.svg" alt="Deploy web preview"></a>
+</p>
+
 > **它不是 Safari 里打开的网页。**  
 > 这个仓库会打包出一个独立的 iPad App：桌面有自己的图标，启动后全屏运行，没有地址栏，也不需要先打开 Safari。App 使用 WKWebView 承载已经写好的无限画布绘制引擎（Capacitor 原生外壳），手写笔迹实时渲染在本地。
 
-> **当前状态**：v1.1.0。Web 端已通过 17 个单元测试和 11 个浏览器自动化场景验证；iOS 安装包由 GitHub Actions 在 macOS 云构建机上生成，详见[安装到 iPad](#安装到-ipad)。本机是 Windows，无法在本机运行 Xcode 编译或 iPad 实机手写测试，这点请先知悉。
+> **当前状态**：v1.1.0。Web 端已通过 17 个单元测试和 11 个浏览器自动化场景验证；iOS 安装包已由 GitHub Actions 在 macOS 26 / Xcode 26 上成功构建，可在 [GitHub Releases](https://github.com/Toayoo/inkverse/releases/latest) 直接下载未签名 IPA。尚未在 iPad 实机上验证手写延迟和压感曲线，这点请先知悉。
 
 ---
 
@@ -87,12 +100,18 @@ Procreate 的手感很好，但画布有边界；常见的笔记 App 要么按�
 
 ## 安装到 iPad
 
-> 需要：一个 GitHub 账号、一台 Windows 或 Mac 电脑、iPad（iPadOS 15 或更新）、数据线、任意免费 Apple ID。  
+> 需要：一台 Windows 或 Mac 电脑、iPad（iPadOS 15 或更新）、数据线、任意免费 Apple ID。如果想自己从源码重新构建，还需要一个 GitHub 账号。  
 > 不需要：Mac、付费开发者账号、App Store。
+
+### 最快：直接下载已构建的 IPA
+
+打开 [GitHub Releases](https://github.com/Toayoo/inkverse/releases/latest)，下载 `Inkverse-unsigned.ipa`，然后直接跳到[第 3 步](#第-3-步用免费-apple-id-签名并安装)签名安装。
+
+下面的第 1、2 步只适用于想自己修改代码、重新构建的情况。
 
 ### 第 1 步：把仓库放到 GitHub
 
-如果这个仓库已经发布在 GitHub 上，直接 **Fork**；否则新建一个 GitHub 仓库，把本项目推送到 `main` 分支：
+本仓库地址是 [Toayoo/inkverse](https://github.com/Toayoo/inkverse)，可以直接 **Fork**；如果要把本项目部署到你自己的仓库，新建仓库后推送到 `main` 分支：
 
 ```bash
 git init -b main
@@ -102,7 +121,7 @@ git remote add origin https://github.com/<你的用户名>/<仓库名>.git
 git push -u origin main
 ```
 
-### 第 2 步：让 GitHub 自动编译 IPA
+### 第 2 步：让 GitHub 自动编译 IPA（可选）
 
 仓库里的 `.github/workflows/build-ios.yml` 会使用 GitHub 的 macOS 26 云构建机（Xcode 26 + Swift Package Manager）自动编译：
 
@@ -299,7 +318,7 @@ xcodebuild \
 - 没有套索/区域选择、移动已画笔迹、文字输入框、图片插入、复制粘贴笔迹。橡皮和压感笔迹都不可整体变形。
 - 图层合成在软件里完成；极大的笔记（数万笔）在低端 iPad 上可能出现重绘变慢。可以按图层隐藏内容或拆分到多篇笔记。
 - 没有 iCloud / 跨设备同步，数据只在本机。
-- 当前环境是 Windows：单元测试和浏览器自动化（绘制、模拟笔压、触控平移缩放、底板、图层、导入导出、离线重载、响应式布局）已执行通过；无法在本机实际运行 Xcode 编译，也尚未在 iPad 实机 + Apple Pencil 上验证手写延迟和压感曲线。iOS 工作流首次运行时，请留意 Actions 日志；发现问题可以带日志提 Issue。
+- 验证范围：单元测试和浏览器自动化（绘制、模拟笔压、触控平移缩放、底板、图层、导入导出、离线重载、响应式布局）已执行通过；iOS 安装包已由 GitHub Actions 在 macOS 26 / Xcode 26 上成功编译；但尚未在 iPad 实机 + Apple Pencil 上验证手写延迟和压感曲线。发现问题可以带日志提 Issue。
 - 采用免费侧载，签名 7 天到期；它不适合作为 App Store 长期分发的最终形态。如果这个项目验证成功，下一步值得把绘制层迁移到原生 Swift + PencilKit/Metal，保留现有的无限画布与交互设计。
 
 ### 路线图
