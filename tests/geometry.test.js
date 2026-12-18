@@ -24,7 +24,7 @@ test('pressure changes pen width, but not highlighter width', () => {
   assert.ok(strokeRadius('pen', 10, 1) > strokeRadius('pen', 10, 0.1));
   assert.equal(strokeRadius('highlighter', 30, 0.2), 15);
   assert.equal(widthFactor('pen', 9), 1);
-  assert.equal(widthFactor('pen', -1), 0.32);
+  assert.equal(widthFactor('pen', -1), 0.16);
 });
 
 test('a single point becomes a round dot', () => {

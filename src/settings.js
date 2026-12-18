@@ -223,6 +223,7 @@ export function createDefaultSettings() {
     customBrushes: [],
     fingerDraw: false,
     pressure: true,
+    pressureStrength: 1.8,
     shapeRecognition: true,
     shapeHoldMs: DEFAULT_SHAPE_HOLD_MS,
     fillReferenceAll: false,
@@ -281,6 +282,10 @@ export function normalizeSettings(raw) {
     customBrushes,
     fingerDraw: src.fingerDraw === true,
     pressure: src.pressure !== false,
+    pressureStrength: (() => {
+      const raw = Number(src.pressureStrength);
+      return Number.isFinite(raw) ? Math.round(Math.min(2.5, Math.max(0.5, raw)) * 100) / 100 : 1.8;
+    })(),
     shapeRecognition: src.shapeRecognition !== false,
     shapeHoldMs,
     fillReferenceAll: src.fillReferenceAll === true,

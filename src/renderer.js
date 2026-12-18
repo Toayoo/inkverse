@@ -8,6 +8,7 @@ import {
   viewWorldRect
 } from './geometry.js';
 import { rgbToHex } from './settings.js';
+import { imageBounds } from './model.js';
 
 /* ------------------------------------------------------------------ */
 /* Cached vector paths                                                 */
@@ -432,17 +433,22 @@ function drawLayerStrokes(ctx, layer, liveStroke, camera, view, options = {}) {
     // Inserted images sit above fills but below ink on the same layer, so the
     // user can write or draw annotations directly over a photo or diagram.
     for (const image of layer.images || []) {
-      const bounds = [image.x, image.y, image.x + image.width, image.y + image.height];
+      const bounds = imageBounds(image);
       if (!boundsIntersect(bounds, rect)) continue;
       if (clipRects && !intersectsAny(bounds, clipRects)) continue;
       const decoded = getFillImage(image);
       if (!decoded) continue;
+      const rotation = Number.isFinite(image.rotation) ? image.rotation : 0;
+      const cx = image.x + image.width / 2;
+      const cy = image.y + image.height / 2;
       ctx.save();
       ctx.globalAlpha = 1;
       ctx.globalCompositeOperation = 'source-over';
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(decoded, image.x, image.y, image.width, image.height);
+      ctx.translate(cx, cy);
+      ctx.rotate(rotation);
+      ctx.drawImage(decoded, -image.width / 2, -image.height / 2, image.width, image.height);
       ctx.restore();
     }
   }

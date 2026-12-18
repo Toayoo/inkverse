@@ -128,6 +128,18 @@ export function normalizeFill(raw) {
   };
 }
 
+/** Axis-aligned world bounds of an inserted image, including its rotation. */
+export function imageBounds(image) {
+  const cx = image.x + image.width / 2;
+  const cy = image.y + image.height / 2;
+  const rotation = Number.isFinite(image.rotation) ? image.rotation : 0;
+  const cos = Math.abs(Math.cos(rotation));
+  const sin = Math.abs(Math.sin(rotation));
+  const halfW = (image.width * cos + image.height * sin) / 2;
+  const halfH = (image.width * sin + image.height * cos) / 2;
+  return [cx - halfW, cy - halfH, cx + halfW, cy + halfH];
+}
+
 /** A user-inserted raster image placed in a layer, drawn under its strokes. */
 export function normalizeImage(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -135,6 +147,8 @@ export function normalizeImage(raw) {
   const y = Number(raw.y);
   const width = Number(raw.width);
   const height = Number(raw.height);
+  const rotationRaw = Number(raw.rotation);
+  const rotation = Number.isFinite(rotationRaw) ? Math.atan2(Math.sin(rotationRaw), Math.cos(rotationRaw)) : 0;
   const data = typeof raw.data === 'string' ? raw.data : '';
   if (![x, y, width, height].every(Number.isFinite)) return null;
   if (width <= 0 || height <= 0) return null;
@@ -145,6 +159,7 @@ export function normalizeImage(raw) {
     y,
     width,
     height,
+    rotation,
     data
   };
 }
@@ -295,7 +310,7 @@ export function contentBounds(note, options = {}) {
       bounds = unionBounds(bounds, [fill.x, fill.y, fill.x + fill.width, fill.y + fill.height]);
     }
     for (const image of layer.images || []) {
-      bounds = unionBounds(bounds, [image.x, image.y, image.x + image.width, image.y + image.height]);
+      bounds = unionBounds(bounds, imageBounds(image));
     }
   }
   return bounds;

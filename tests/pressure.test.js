@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chooseEventPressure, penPressureOrNull, usableNativeForce } from '../src/pressure.js';
+import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce } from '../src/pressure.js';
 
 test('coalesced pen samples with zero pressure inherit the dispatched pressure', () => {
   const main = { pointerType: 'pen', pressure: 0.82 };
@@ -41,4 +41,13 @@ test('native Pencil force is used while fresh and not after a finished stroke', 
   assert.equal(usableNativeForce(began, 1500), null, 'stale native readings should be ignored');
   assert.equal(usableNativeForce({ gotNative: false, force: 0.5, phase: 'moved', lastAt: 1000 }, 1000), null);
   assert.equal(usableNativeForce({ gotNative: true, force: 0, phase: 'moved', lastAt: 1000 }, 1000), null);
+});
+
+test('pressure strength amplifies light-to-heavy contrast without exceeding 1', () => {
+  assert.ok(Math.abs(applyPressureGain(0.2, 1.6) - 0.32) < 1e-9);
+  assert.equal(applyPressureGain(0.8, 1.6), 1);
+  assert.equal(applyPressureGain(0.5, 1), 0.5);
+  assert.ok(applyPressureGain(0.3, 2.4) > applyPressureGain(0.3, 1));
+  assert.equal(applyPressureGain(0.5, 99), 1, 'gain should be limited');
+  assert.equal(applyPressureGain(0, 2), 0.5);
 });

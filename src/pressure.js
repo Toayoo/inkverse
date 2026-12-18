@@ -31,6 +31,21 @@ export function penPressureOrNull(event) {
 }
 
 /**
+ * A user-facing "pressure strength" multiplier. Native Pencil forces are
+ * normalized by the hardware maximum (often ~4.17), so ordinary writing sits
+ * well below 1.0 and a linear width curve feels subtle. Amplifying before the
+ * stroke's own pressureCurve gives a much more expressive light-to-heavy
+ * range; the value is clamped so strokes never exceed the brush's max width.
+ */
+export function applyPressureGain(force, strength = 1) {
+  const p = validPressure(force);
+  if (p === null) return 0.5;
+  const gainRaw = Number(strength);
+  const gain = Number.isFinite(gainRaw) ? Math.max(0.4, Math.min(3, gainRaw)) : 1.8;
+  return Math.max(0.02, Math.min(1, p * gain));
+}
+
+/**
  * Normalized Apple Pencil force forwarded by the native iOS shell. Native
  * events can arrive just before or just after the web PointerEvent; use the
  * most recent reading only while it is fresh. A finished reading is accepted

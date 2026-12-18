@@ -7,6 +7,7 @@ import {
   createNotebook,
   duplicateNotebook,
   getActiveLayer,
+  imageBounds,
   nextLayerName,
   normalizeBackground,
   normalizeCamera,
@@ -185,4 +186,13 @@ test('inserted images normalize, expand content bounds, and duplicate safely', (
   assert.equal(copy.layers[0].images.length, 1);
   assert.notEqual(copy.layers[0].images[0].id, image.id);
   assert.equal(copy.layers[0].images[0].data, image.data);
+});
+
+test('image rotation normalizes and rotates its content bounds', () => {
+  const image = normalizeImage({ x: -50, y: -25, width: 100, height: 50, rotation: Math.PI / 2, data: 'data:image/png;base64,AAAA' });
+  assert.ok(Math.abs(image.rotation - Math.PI / 2) < 1e-9);
+  const bounds = imageBounds(image);
+  for (let i = 0; i < 4; i++) assert.ok(Math.abs(bounds[i] - [-25, -50, 25, 50][i]) < 1e-9);
+  const fullTurn = normalizeImage({ x: 0, y: 0, width: 10, height: 10, rotation: Math.PI * 2, data: 'data:image/png;base64,AAAA' });
+  assert.ok(Math.abs(fullTurn.rotation) < 1e-9);
 });
