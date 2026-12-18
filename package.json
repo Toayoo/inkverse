@@ -1,6 +1,6 @@
 {
   "name": "inkverse",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "墨界 Inkverse — 为 iPad 打造的免费开源无限画布手写笔记应用",
   "private": true,
   "type": "module",

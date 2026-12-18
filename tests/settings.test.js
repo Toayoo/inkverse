@@ -26,6 +26,9 @@ test('default settings contain a preset for every tool', () => {
   assert.equal(settings.fingerDraw, false);
   assert.equal(settings.pressure, true);
   assert.equal(settings.pressureStrength, 1.8);
+  assert.equal(settings.simulatePressure, true);
+  assert.equal(settings.speedSensitivity, 0.8);
+  assert.equal(settings.selectionShape, 'rect');
   assert.equal(settings.shapeRecognition, true);
   assert.equal(settings.shapeHoldMs, 460);
   assert.equal(settings.fillReferenceAll, false);

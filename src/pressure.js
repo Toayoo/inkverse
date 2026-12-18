@@ -46,6 +46,19 @@ export function applyPressureGain(force, strength = 1) {
 }
 
 /**
+ * Velocity-to-pressure mapping for styluses that report a constant force.
+ * Speed is in CSS pixels per millisecond; slow strokes stay thick, fast
+ * strokes thin out. This is a simulated dynamic, not hardware pressure.
+ */
+export function simulatedPressureTarget(speed, sensitivity = 0.8) {
+  const s = Number.isFinite(Number(speed)) ? Math.max(0, Number(speed)) : 0;
+  const kRaw = Number(sensitivity);
+  const k = Number.isFinite(kRaw) ? Math.max(0.1, Math.min(1, kRaw)) : 0.8;
+  const norm = Math.min(1, s / 1.6);
+  return Math.max(0.18, Math.min(1, 1 - 0.82 * Math.pow(norm, 0.8) * k));
+}
+
+/**
  * Normalized Apple Pencil force forwarded by the native iOS shell. Native
  * events can arrive just before or just after the web PointerEvent; use the
  * most recent reading only while it is fresh. A finished reading is accepted

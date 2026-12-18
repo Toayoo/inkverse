@@ -224,6 +224,9 @@ export function createDefaultSettings() {
     fingerDraw: false,
     pressure: true,
     pressureStrength: 1.8,
+    simulatePressure: true,
+    speedSensitivity: 0.8,
+    selectionShape: 'rect',
     shapeRecognition: true,
     shapeHoldMs: DEFAULT_SHAPE_HOLD_MS,
     fillReferenceAll: false,
@@ -286,6 +289,12 @@ export function normalizeSettings(raw) {
       const raw = Number(src.pressureStrength);
       return Number.isFinite(raw) ? Math.round(Math.min(2.5, Math.max(0.5, raw)) * 100) / 100 : 1.8;
     })(),
+    simulatePressure: src.simulatePressure !== false,
+    speedSensitivity: (() => {
+      const raw = Number(src.speedSensitivity);
+      return Number.isFinite(raw) ? Math.round(Math.min(1, Math.max(0.2, raw)) * 100) / 100 : 0.8;
+    })(),
+    selectionShape: src.selectionShape === 'lasso' ? 'lasso' : 'rect',
     shapeRecognition: src.shapeRecognition !== false,
     shapeHoldMs,
     fillReferenceAll: src.fillReferenceAll === true,

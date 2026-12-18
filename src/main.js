@@ -61,7 +61,14 @@ import { ColorWheel } from './color-wheel.js';
 import { buildFillPatchRGBA, floodFillRegion, FILL_ALPHA_THRESHOLD } from './fill.js';
 import { recognizeShape, shapePivot } from './shapes.js';
 import { hitTestStroke } from './erase.js';
-import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce, usableTouchForce } from './pressure.js';
+import {
+  applyPressureGain,
+  chooseEventPressure,
+  penPressureOrNull,
+  simulatedPressureTarget,
+  usableNativeForce,
+  usableTouchForce
+} from './pressure.js';
 
 /* ------------------------------------------------------------------ */
 /* Elements                                                            */
@@ -89,8 +96,12 @@ const dom = {
   selectionGroupFrame: $('#selectionGroupFrame'),
   selectionGroupLabel: $('#selectionGroupLabel'),
   selectionMarquee: $('#selectionMarquee'),
+  selectionLasso: $('#selectionLasso'),
+  selectionLassoPath: $('#selectionLassoPath'),
   selectionToolbar: $('#selectionToolbar'),
   selectionStatus: $('#selectionStatus'),
+  btnSelectRect: $('#btnSelectRect'),
+  btnSelectLasso: $('#btnSelectLasso'),
   btnCropImage: $('#btnCropImage'),
   btnCropApply: $('#btnCropApply'),
   btnCropCancel: $('#btnCropCancel'),
@@ -162,6 +173,10 @@ const dom = {
   pressureStrength: $('#pressureStrength'),
   pressureStrengthValue: $('#pressureStrengthValue'),
   pressureStrengthField: $('#pressureStrengthField'),
+  switchSimulatePressure: $('#switchSimulatePressure'),
+  speedSensitivity: $('#speedSensitivity'),
+  speedSensitivityValue: $('#speedSensitivityValue'),
+  speedSensitivityField: $('#speedSensitivityField'),
   pressureSourceHint: $('#pressureSourceHint'),
   pressureDiag: $('#pressureDiag'),
   switchShapeRecognition: $('#switchShapeRecognition'),
@@ -273,6 +288,7 @@ let selectedImageRef = null;
 let imageDrag = null;
 let selectionGroup = null;
 let marquee = null;
+let lasso = null;
 let cropState = null;
 let cropDrag = null;
 let pressureUiTimer = 0;
@@ -334,7 +350,17 @@ const touchPressureState = {
 const forceStats = {
   native: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 },
   touch: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 },
-  web: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 }
+  web: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 },
+  sim: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 }
+};
+
+const simulatedPressureState = {
+  active: false,
+  lastX: 0,
+  lastY: 0,
+  lastT: 0,
+  speed: 0,
+  pressure: 0.82
 };
 
 function recordForceSample(source, force) {
@@ -1015,7 +1041,7 @@ function drawPreview() {
 
 function updateBrushPressureTip() {
   dom.brushPressureTip.textContent = settings.pressure
-    ? '压感已开启：力度会改变笔迹粗细，可在「设置」中关闭。'
+    ? '压感已开启：真实笔压优先；没有真实力度时按速度模拟粗细（慢→粗、快→细）并收锋。'
     : '压感已关闭：新笔迹使用固定粗细，可在「设置」中重新开启。';
 }
 
@@ -1069,7 +1095,7 @@ function buildBrushBar() {
   const selectButton = document.createElement('button');
   selectButton.type = 'button';
   selectButton.className = 'brush-quick brush-quick-select';
-  selectButton.title = '选择：点图片可移动/缩放/旋转；用 Pencil 或鼠标在空白处拖出选框，可多选并移动笔迹';
+  selectButton.title = '选择：点图片可移动/缩放/拉伸/旋转；用 Pencil 或鼠标在空白处拖出矩形或自由套索，可多选并移动笔迹';
   selectButton.setAttribute('aria-label', '选择工具');
   selectButton.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-select"></use></svg><span class="quick-label">选择</span>';
   selectButton.addEventListener('click', () => {
@@ -1080,7 +1106,7 @@ function buildBrushBar() {
     }
     if (!note) return;
     setImageSelectMode(true);
-    toast('选择：点图片调整；用 Pencil/鼠标在空白处拖出选框，可多选并移动笔迹；选一支笔退出', 3400);
+    toast('选择：点图片调整；用 Pencil/鼠标在空白处拖出矩形或自由套索（下方切换），可多选并移动笔迹', 3400);
   });
   dom.selectToolButton = selectButton;
   dom.brushBar.append(selectButton);
@@ -1833,8 +1859,10 @@ function clearSelectionState() {
   cropState = null;
   cropDrag = null;
   marquee = null;
+  lasso = null;
   imageDrag = null;
   if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
+  hideLassoPath();
   updateImageSelectionUI();
 }
 
@@ -1844,7 +1872,9 @@ function setSelectionItems(items) {
   cropState = null;
   cropDrag = null;
   marquee = null;
+  lasso = null;
   imageDrag = null;
+  hideLassoPath();
   if (!items || !items.length) {
     updateImageSelectionUI();
     return;
@@ -1893,7 +1923,7 @@ function updateSelectionGroupUI() {
 function updateSelectionToolbar() {
   const bar = dom.selectionToolbar;
   if (!bar) return;
-  const show = imageSelectMode && (cropState || selectedImageRef || selectionGroup);
+  const show = imageSelectMode;
   if (!show) {
     bar.classList.add('hidden');
     return;
@@ -1902,17 +1932,27 @@ function updateSelectionToolbar() {
   const cropping = !!cropState;
   dom.btnCropApply?.classList.toggle('hidden', !cropping);
   dom.btnCropCancel?.classList.toggle('hidden', !cropping);
+  dom.btnSelectRect?.classList.toggle('hidden', cropping);
+  dom.btnSelectLasso?.classList.toggle('hidden', cropping);
+  dom.btnSelectRect?.classList.toggle('active', settings.selectionShape !== 'lasso');
+  dom.btnSelectLasso?.classList.toggle('active', settings.selectionShape === 'lasso');
+  dom.btnSelectRect?.setAttribute('aria-pressed', settings.selectionShape !== 'lasso' ? 'true' : 'false');
+  dom.btnSelectLasso?.setAttribute('aria-pressed', settings.selectionShape === 'lasso' ? 'true' : 'false');
   dom.btnCropImage?.classList.toggle('hidden', cropping || !(selectedImageRef && !selectionGroup));
-  dom.btnDeselect?.classList.toggle('hidden', cropping || !(selectedImageRef || selectionGroup));
+  dom.btnDeselect?.classList.toggle('hidden', cropping);
   if (!dom.selectionStatus) return;
   if (cropping) {
     dom.selectionStatus.textContent = '裁剪：拖动四角调整保留区域';
   } else if (selectedImageRef) {
     dom.selectionStatus.textContent = '图片：拖动移动 · 四角等比缩放 · 四边拉伸 · 上方圆点旋转';
-  } else {
+  } else if (selectionGroup) {
     const entries = getSelectionGroupEntries();
     const { strokes, images } = selectionCounts(entries);
     dom.selectionStatus.textContent = `已选 ${entries.length} 项${images ? `（${images} 张图片` : '（'}${images && strokes ? '，' : ''}${strokes ? `${strokes} 笔` : ''}）· 拖动选区移动`;
+  } else {
+    dom.selectionStatus.textContent = settings.selectionShape === 'lasso'
+      ? '自由套索：在空白处拖动，圈住笔迹或图片'
+      : '矩形框选：在空白处拖动，框住笔迹或图片';
   }
 }
 
@@ -1984,6 +2024,10 @@ function validateImageSelection() {
     }
   }
   if (marquee && !imageSelectMode) marquee = null;
+  if (lasso && !imageSelectMode) {
+    lasso = null;
+    hideLassoPath();
+  }
   updateImageSelectionUI();
 }
 
@@ -1997,9 +2041,11 @@ function setImageSelectMode(next) {
   } else {
     imageDrag = null;
     marquee = null;
+    lasso = null;
     cropDrag = null;
     cropState = null;
     if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
+    hideLassoPath();
   }
   imageSelectMode = active;
   dom.stage.classList.toggle('select-mode', imageSelectMode);
@@ -2015,6 +2061,7 @@ function selectImageObject(layer, image) {
   cropState = null;
   cropDrag = null;
   marquee = null;
+  lasso = null;
   imageDrag = null;
   imageSelectMode = true;
   dom.stage.classList.add('select-mode');
@@ -2446,6 +2493,221 @@ function endMarquee(event, isCancel = false) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Freehand lasso selection                                            */
+/* ------------------------------------------------------------------ */
+
+function hideLassoPath() {
+  if (dom.selectionLasso) dom.selectionLasso.classList.add('hidden');
+  if (dom.selectionLassoPath) dom.selectionLassoPath.setAttribute('points', '');
+}
+
+function polygonBounds(polygon) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of polygon) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+function pointInPolygon(x, y, polygon) {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+function segmentCross(ax, ay, bx, by) {
+  return ax * by - ay * bx;
+}
+
+function onSegment(ax, ay, bx, by, px, py) {
+  return px >= Math.min(ax, bx) - 1e-7 && px <= Math.max(ax, bx) + 1e-7
+    && py >= Math.min(ay, by) - 1e-7 && py <= Math.max(ay, by) + 1e-7;
+}
+
+function segmentsIntersect(a, b, c, d) {
+  const o1 = segmentCross(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
+  const o2 = segmentCross(b.x - a.x, b.y - a.y, d.x - a.x, d.y - a.y);
+  const o3 = segmentCross(d.x - c.x, d.y - c.y, a.x - c.x, a.y - c.y);
+  const o4 = segmentCross(d.x - c.x, d.y - c.y, b.x - c.x, b.y - c.y);
+  const eps = 1e-9;
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) return true;
+  if (Math.abs(o1) <= eps && onSegment(a.x, a.y, b.x, b.y, c.x, c.y)) return true;
+  if (Math.abs(o2) <= eps && onSegment(a.x, a.y, b.x, b.y, d.x, d.y)) return true;
+  if (Math.abs(o3) <= eps && onSegment(c.x, c.y, d.x, d.y, a.x, a.y)) return true;
+  if (Math.abs(o4) <= eps && onSegment(c.x, c.y, d.x, d.y, b.x, b.y)) return true;
+  return false;
+}
+
+function strokeIntersectsPolygon(stroke, polygon) {
+  if (!stroke || !Array.isArray(stroke.points) || stroke.points.length < 3) return false;
+  const bounds = strokePointBounds(stroke);
+  if (!bounds || !boundsIntersect(bounds, polygonBounds(polygon))) return false;
+  const points = stroke.points;
+  for (let i = 0; i + 2 < points.length; i += 3) {
+    if (pointInPolygon(points[i], points[i + 1], polygon)) return true;
+  }
+  for (let i = 0; i + 5 < points.length; i += 3) {
+    const a = { x: points[i], y: points[i + 1] };
+    const b = { x: points[i + 3], y: points[i + 4] };
+    for (let k = 0; k < polygon.length; k++) {
+      if (segmentsIntersect(a, b, polygon[k], polygon[(k + 1) % polygon.length])) return true;
+    }
+  }
+  return false;
+}
+
+function imageCorners(image) {
+  const cx = image.x + image.width / 2;
+  const cy = image.y + image.height / 2;
+  const rot = Number.isFinite(image.rotation) ? image.rotation : 0;
+  const cos = Math.cos(rot);
+  const sin = Math.sin(rot);
+  const hw = image.width / 2;
+  const hh = image.height / 2;
+  return [
+    { x: cx - hw * cos + hh * sin, y: cy - hw * sin - hh * cos },
+    { x: cx + hw * cos + hh * sin, y: cy + hw * sin - hh * cos },
+    { x: cx + hw * cos - hh * sin, y: cy + hw * sin + hh * cos },
+    { x: cx - hw * cos - hh * sin, y: cy - hw * sin + hh * cos }
+  ];
+}
+
+function imageIntersectsPolygon(image, polygon) {
+  const corners = imageCorners(image);
+  const cx = image.x + image.width / 2;
+  const cy = image.y + image.height / 2;
+  if (pointInPolygon(cx, cy, polygon)) return true;
+  if (corners.some((corner) => pointInPolygon(corner.x, corner.y, polygon))) return true;
+  if (polygon.some((point) => imageInsidePoint(image, point))) return true;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    for (let k = 0; k < 4; k++) {
+      if (segmentsIntersect(a, b, corners[k], corners[(k + 1) % 4])) return true;
+    }
+  }
+  return false;
+}
+
+function collectLassoItems(polygon) {
+  const items = [];
+  if (!note || polygon.length < 3) return items;
+  for (const layer of note.layers) {
+    if (!layer.visible || layer.opacity <= 0.001) continue;
+    for (const stroke of layer.strokes) {
+      if (strokeIntersectsPolygon(stroke, polygon)) items.push({ kind: 'stroke', layerId: layer.id, strokeId: stroke.id });
+    }
+    for (const image of layer.images || []) {
+      if (imageIntersectsPolygon(image, polygon)) items.push({ kind: 'image', layerId: layer.id, imageId: image.id });
+    }
+  }
+  return items;
+}
+
+function startLasso(event, point) {
+  refreshStageRect();
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  lasso = {
+    pointerId: event.pointerId,
+    points: [{ x: point.x, y: point.y }],
+    startX: point.x,
+    startY: point.y,
+    lastX: point.x,
+    lastY: point.y,
+    movedDistance: 0,
+    startWorld: { x: world.x, y: world.y },
+    currentWorld: { x: world.x, y: world.y },
+    moved: false
+  };
+}
+
+function updateLasso(event) {
+  const l = lasso;
+  if (!l || event.pointerId !== l.pointerId) return false;
+  const point = localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  l.currentWorld = { x: world.x, y: world.y };
+  const step = Math.hypot(point.x - l.lastX, point.y - l.lastY);
+  if (step >= 2) {
+    l.points.push({ x: point.x, y: point.y });
+    l.lastX = point.x;
+    l.lastY = point.y;
+    l.movedDistance += step;
+  }
+  if (!l.moved && (l.movedDistance >= 4 || Math.hypot(point.x - l.startX, point.y - l.startY) >= 4)) {
+    l.moved = true;
+    selectedImageRef = null;
+    selectionGroup = null;
+    cropState = null;
+    cropDrag = null;
+    imageDrag = null;
+    marquee = null;
+    if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
+    updateImageSelectionUI();
+  }
+  if (l.moved && dom.selectionLasso && dom.selectionLassoPath) {
+    dom.selectionLasso.classList.remove('hidden');
+    dom.selectionLassoPath.setAttribute('points', l.points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '));
+  }
+  return l.moved;
+}
+
+function endLasso(event = null, isCancel = false) {
+  const l = lasso;
+  if (!l) return false;
+  if (!isCancel && event) updateLasso(event);
+  const moved = l.moved;
+  const points = l.points.map((p) => ({ ...p }));
+  lasso = null;
+  hideLassoPath();
+  if (isCancel) {
+    updateImageSelectionUI();
+    return true;
+  }
+  if (!moved) {
+    clearSelectionState();
+    setImageSelectMode(false);
+    return true;
+  }
+  let area2 = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  if (points.length < 3 || Math.abs(area2) / 2 < 25) {
+    selectedImageRef = null;
+    selectionGroup = null;
+    updateImageSelectionUI();
+    toast('套索范围太小，画一个大一点的圈', 1800);
+    return true;
+  }
+  const polygon = points.map((p) => screenToWorld(camera, p.x, p.y, renderer.cssW, renderer.cssH));
+  const items = collectLassoItems(polygon);
+  if (items.length) {
+    setSelectionItems(items);
+  } else {
+    selectedImageRef = null;
+    selectionGroup = null;
+    updateImageSelectionUI();
+    toast('选区里没有笔迹或图片', 1800);
+  }
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* Image crop                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -2797,6 +3059,13 @@ function updateSettingsUI() {
   dom.pressureStrengthValue.textContent = `${pressurePct}%`;
   dom.pressureStrength.disabled = !settings.pressure;
   dom.pressureStrengthField.classList.toggle('disabled-field', !settings.pressure);
+  dom.switchSimulatePressure.setAttribute('aria-checked', settings.simulatePressure ? 'true' : 'false');
+  const speedPct = Math.round(settings.speedSensitivity * 100);
+  dom.speedSensitivity.value = String(Math.round(settings.speedSensitivity * 100 / 10) * 10);
+  dom.speedSensitivityValue.textContent = `${speedPct}%`;
+  const speedDisabled = !settings.pressure || !settings.simulatePressure;
+  dom.speedSensitivity.disabled = speedDisabled;
+  dom.speedSensitivityField.classList.toggle('disabled-field', speedDisabled);
   dom.switchShapeRecognition.setAttribute('aria-checked', settings.shapeRecognition ? 'true' : 'false');
   dom.switchFillReferenceAll.setAttribute('aria-checked', settings.fillReferenceAll ? 'true' : 'false');
   dom.shapeHold.value = String(settings.shapeHoldMs);
@@ -2908,9 +3177,11 @@ function setActiveNotebook(target) {
   imageDrag = null;
   selectionGroup = null;
   marquee = null;
+  lasso = null;
   cropState = null;
   cropDrag = null;
   if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
+  hideLassoPath();
   dom.stage.classList.remove('select-mode');
   setEyedropperActive(false);
   updateAllNotebookUI();
@@ -3718,6 +3989,8 @@ function updatePressureSourceUI() {
       text = '压感来源：iPad 原生 Pencil 力度（已生效）';
     } else if (source === 'touch') {
       text = '压感来源：Touch 触控力度（已生效）';
+    } else if (source === 'sim') {
+      text = '压感来源：速度模拟（未检测到真实笔压，慢→粗 / 快→细 + 收锋）';
     } else if (source === 'web') {
       text = nativePressureState.shell || touchPressureState.gotTouch
         ? '压感来源：Web 指针事件（原生 / Touch 力度未变化或不可用）'
@@ -3731,8 +4004,14 @@ function updatePressureSourceUI() {
     dom.pressureSourceHint.dataset.source = source;
   }
   if (dom.pressureDiag) {
-    const anyVarying = forceStats.native.capable || forceStats.touch.capable || forceStats.web.capable;
-    dom.pressureDiag.textContent = `力度读数：${forceStatText('native', '原生')} · ${forceStatText('touch', 'Touch')} · ${forceStatText('web', '指针')}`;
+    const anyVarying = forceStats.native.capable || forceStats.touch.capable || forceStats.web.capable || forceStats.sim.seen > 0;
+    const parts = [
+      forceStatText('native', '原生'),
+      forceStatText('touch', 'Touch'),
+      forceStatText('web', '指针')
+    ];
+    if (forceStats.sim.seen) parts.push(forceStatText('sim', '模拟'));
+    dom.pressureDiag.textContent = `力度读数：${parts.join(' · ')}`;
     dom.pressureDiag.dataset.varying = anyVarying ? 'true' : 'false';
   }
 }
@@ -3741,6 +4020,56 @@ function amplifiedPenPressure(event) {
   const pressure = penPressureOrNull(event);
   if (pressure === null || !settings.pressure) return null;
   return applyPressureGain(pressure, settings.pressureStrength);
+}
+
+function resetSimulatedPressure() {
+  simulatedPressureState.active = false;
+  simulatedPressureState.lastX = 0;
+  simulatedPressureState.lastY = 0;
+  simulatedPressureState.lastT = 0;
+  simulatedPressureState.speed = 0;
+  simulatedPressureState.pressure = 0.82;
+}
+
+/**
+ * Velocity-driven fallback for styluses that report a fixed force (the user's
+ * third-party Apple-Pencil-style pen reports 0.12 everywhere). Slow strokes
+ * stay thick, fast strokes thin out; built-in pen/pencil also carry a small
+ * start/end taper. This is intentionally not passed through pressureStrength:
+ * that gain is calibrated for normalized hardware force only.
+ */
+function simulatedSpeedPressure(event, allowEnded = false) {
+  if (!settings.simulatePressure || !event || event.pointerType !== 'pen') return null;
+  const type = event.type || '';
+  if (allowEnded && (type === 'pointerup' || type === 'pointercancel')) {
+    return simulatedPressureState.active ? simulatedPressureState.pressure : null;
+  }
+  const now = performance.now();
+  const x = event.clientX - stageRect.left;
+  const y = event.clientY - stageRect.top;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (!simulatedPressureState.active) {
+    simulatedPressureState.active = true;
+    simulatedPressureState.lastX = x;
+    simulatedPressureState.lastY = y;
+    simulatedPressureState.lastT = now;
+    simulatedPressureState.speed = 0;
+    simulatedPressureState.pressure = 0.82;
+    return simulatedPressureState.pressure;
+  }
+  const dt = Math.max(1, now - simulatedPressureState.lastT);
+  const dist = Math.hypot(x - simulatedPressureState.lastX, y - simulatedPressureState.lastY);
+  const rawSpeed = clamp(dist / dt, 0, 6);
+  simulatedPressureState.speed = simulatedPressureState.speed === 0
+    ? rawSpeed
+    : simulatedPressureState.speed * 0.65 + rawSpeed * 0.35;
+  simulatedPressureState.lastX = x;
+  simulatedPressureState.lastY = y;
+  simulatedPressureState.lastT = now;
+  const sensitivity = clamp(Number(settings.speedSensitivity) || 0.8, 0.1, 1);
+  const target = simulatedPressureTarget(simulatedPressureState.speed, sensitivity);
+  simulatedPressureState.pressure += (target - simulatedPressureState.pressure) * 0.6;
+  return simulatedPressureState.pressure;
 }
 
 /**
@@ -3772,11 +4101,22 @@ function choosePenForceForEvent(event, allowEnded = false) {
   add('native', usableNativeForce(nativePressureState, now, { allowEnded, maxAge: 240 }));
   add('touch', usableTouchForce(touchPressureState, now, { allowEnded, maxAge: 240 }));
   if (webRaw !== null) add('web', webRaw);
-  if (!candidates.length) return null;
   const order = { native: 0, touch: 1, web: 2 };
   const varying = candidates
     .filter((item) => item.capable || item.range >= 0.025)
     .sort((a, b) => order[a.source] - order[b.source] || b.range - a.range);
+  if (!varying.length && settings.simulatePressure) {
+    const simulated = simulatedSpeedPressure(event, allowEnded);
+    if (simulated !== null) {
+      recordForceSample('sim', simulated);
+      if (nativePressureState.lastSource !== 'sim') {
+        nativePressureState.lastSource = 'sim';
+        schedulePressureUI();
+      }
+      return simulated;
+    }
+  }
+  if (!candidates.length) return null;
   const chosen = varying.length
     ? varying[0]
     : candidates.slice().sort((a, b) => order[a.source] - order[b.source])[0];
@@ -3960,8 +4300,20 @@ function startDrawFromEvent(event) {
   const toolSettings = activeToolSettings();
   const point = localPointFromEvent(event);
   const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  resetSimulatedPressure();
   const pressure = pressureForEvent(event, { allowEnded: false });
   const brush = brushSnapshot(tool, spec);
+  if (event.pointerType === 'pen' && settings.pressure && nativePressureState.lastSource === 'sim') {
+    // Simulated pressure gets a small start/end taper so pen-like brushwork
+    // resembles the velocity + taper dynamics of apps like Procreate.
+    if (tool === 'pen') {
+      brush.taperStart = Math.max(Number(brush.taperStart) || 0, 0.14);
+      brush.taperEnd = Math.max(Number(brush.taperEnd) || 0, 0.2);
+    } else if (tool === 'pencil') {
+      brush.taperStart = Math.max(Number(brush.taperStart) || 0, 0.1);
+      brush.taperEnd = Math.max(Number(brush.taperEnd) || 0, 0.16);
+    }
+  }
   const stroke = {
     id: makeId('stroke'),
     tool,
@@ -4338,7 +4690,7 @@ function onCanvasPointerDown(event) {
   }
 
   if (imageSelectMode && mode === 'idle' && !(event.pointerType === 'mouse' && event.button !== 0)) {
-    if (imageDrag || marquee || cropState) {
+    if (imageDrag || marquee || lasso || cropState) {
       event.preventDefault();
       return;
     }
@@ -4357,7 +4709,8 @@ function onCanvasPointerDown(event) {
       event.preventDefault();
       ensureDisplay();
       capturePointer(event);
-      startMarquee(event, point);
+      if (settings.selectionShape === 'lasso') startLasso(event, point);
+      else startMarquee(event, point);
       return;
     }
     // Blank one-finger touch while selecting falls through to pan/zoom; never draw.
@@ -4433,6 +4786,11 @@ function onCanvasPointerDown(event) {
 
 function onCanvasPointerMove(event) {
   if (!note) return;
+  if (lasso && event.pointerId === lasso.pointerId) {
+    updateLasso(event);
+    event.preventDefault();
+    return;
+  }
   if (marquee && event.pointerId === marquee.pointerId) {
     updateMarquee(event);
     event.preventDefault();
@@ -4496,6 +4854,10 @@ function onCanvasPointerMove(event) {
 }
 
 function onWindowPointerEnd(event, isCancel = false) {
+  if (lasso && event.pointerId === lasso.pointerId) {
+    endLasso(event, isCancel);
+    return;
+  }
   if (cropDrag && event.pointerId === cropDrag.pointerId) {
     endCropDrag(event, isCancel);
     return;
@@ -4854,7 +5216,8 @@ function installDebugApi() {
         stats: {
           native: { ...forceStats.native },
           touch: { ...forceStats.touch },
-          web: { ...forceStats.web }
+          web: { ...forceStats.web },
+          sim: { ...forceStats.sim }
         }
       };
     },
@@ -5102,6 +5465,19 @@ function bindEvents() {
     updateSettingsUI();
     scheduleSettingsSave();
   });
+  dom.switchSimulatePressure.addEventListener('click', () => {
+    settings.simulatePressure = !settings.simulatePressure;
+    updateSettingsUI();
+    scheduleSettingsSave();
+    toast(settings.simulatePressure
+      ? '模拟压感已开启 · 没有真实笔压时按速度改变粗细（慢→粗、快→细）'
+      : '模拟压感已关闭 · 无真实笔压时使用固定粗细');
+  });
+  dom.speedSensitivity.addEventListener('input', () => {
+    settings.speedSensitivity = clamp(Math.round(Number(dom.speedSensitivity.value) / 10) * 10 / 100, 0.2, 1);
+    updateSettingsUI();
+    scheduleSettingsSave();
+  });
   dom.switchShapeRecognition.addEventListener('click', () => {
     settings.shapeRecognition = !settings.shapeRecognition;
     if (!settings.shapeRecognition && draw) clearShapeTimer(draw);
@@ -5178,6 +5554,16 @@ function bindEvents() {
   dom.btnDeselect?.addEventListener('click', () => {
     clearSelectionState();
     setImageSelectMode(false);
+  });
+  dom.btnSelectRect?.addEventListener('click', () => {
+    settings.selectionShape = 'rect';
+    updateSelectionToolbar();
+    scheduleSettingsSave();
+  });
+  dom.btnSelectLasso?.addEventListener('click', () => {
+    settings.selectionShape = 'lasso';
+    updateSelectionToolbar();
+    scheduleSettingsSave();
   });
   dom.canvas.addEventListener('pointerleave', (event) => {
     if (event.pointerType !== 'touch') hideCursorRing();

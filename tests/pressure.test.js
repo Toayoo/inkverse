@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce, usableTouchForce } from '../src/pressure.js';
+import { applyPressureGain, chooseEventPressure, penPressureOrNull, simulatedPressureTarget, usableNativeForce, usableTouchForce } from '../src/pressure.js';
 
 test('coalesced pen samples with zero pressure inherit the dispatched pressure', () => {
   const main = { pointerType: 'pen', pressure: 0.82 };
@@ -60,4 +60,17 @@ test('DOM TouchEvent force follows the same freshness and end rules', () => {
   assert.equal(usableTouchForce(ended, 2120, { allowEnded: true }), 0.64);
   assert.equal(usableTouchForce(touch, 2500), null);
   assert.equal(usableTouchForce({ gotTouch: false, force: 0.5, phase: 'moved', lastAt: 2000 }, 2000), null);
+});
+
+test('simulated velocity pressure is thick when slow and thin when fast', () => {
+  const slow = simulatedPressureTarget(0.1, 0.8);
+  const medium = simulatedPressureTarget(0.8, 0.8);
+  const fast = simulatedPressureTarget(2.5, 0.8);
+  assert.ok(slow > 0.85, `slow should stay thick (${slow})`);
+  assert.ok(medium < slow && medium > fast, 'medium should sit between slow and fast');
+  assert.ok(fast < 0.55, `fast should thin out (${fast})`);
+  assert.ok(simulatedPressureTarget(0.8, 1) < simulatedPressureTarget(0.8, 0.3), 'higher sensitivity means thinner at the same speed');
+  assert.equal(simulatedPressureTarget(0, 0.8), 1);
+  assert.ok(Math.abs(simulatedPressureTarget(99, 0.8) - (1 - 0.82 * 0.8)) < 1e-9, 'clamped at the fast end');
+  assert.ok(Math.abs(simulatedPressureTarget(99, 1) - 0.18) < 1e-9, 'full sensitivity reaches the 0.18 floor');
 });
