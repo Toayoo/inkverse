@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce } from '../src/pressure.js';
+import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce, usableTouchForce } from '../src/pressure.js';
 
 test('coalesced pen samples with zero pressure inherit the dispatched pressure', () => {
   const main = { pointerType: 'pen', pressure: 0.82 };
@@ -50,4 +50,14 @@ test('pressure strength amplifies light-to-heavy contrast without exceeding 1', 
   assert.ok(applyPressureGain(0.3, 2.4) > applyPressureGain(0.3, 1));
   assert.equal(applyPressureGain(0.5, 99), 1, 'gain should be limited');
   assert.equal(applyPressureGain(0, 2), 0.5);
+});
+
+test('DOM TouchEvent force follows the same freshness and end rules', () => {
+  const touch = { gotTouch: true, force: 0.64, phase: 'moved', lastAt: 2000 };
+  assert.equal(usableTouchForce(touch, 2040), 0.64);
+  const ended = { gotTouch: true, force: 0.64, phase: 'ended', lastAt: 2100 };
+  assert.equal(usableTouchForce(ended, 2120), null);
+  assert.equal(usableTouchForce(ended, 2120, { allowEnded: true }), 0.64);
+  assert.equal(usableTouchForce(touch, 2500), null);
+  assert.equal(usableTouchForce({ gotTouch: false, force: 0.5, phase: 'moved', lastAt: 2000 }, 2000), null);
 });

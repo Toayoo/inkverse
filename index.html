@@ -68,7 +68,31 @@
           <button class="image-selection-handle" type="button" data-image-handle="ne" aria-label="缩放图片" title="拖动缩放图片"></button>
           <button class="image-selection-handle" type="button" data-image-handle="se" aria-label="缩放图片" title="拖动缩放图片"></button>
           <button class="image-selection-handle" type="button" data-image-handle="sw" aria-label="缩放图片" title="拖动缩放图片"></button>
+          <button class="image-selection-handle image-selection-edge" type="button" data-image-handle="n" aria-label="纵向拉伸图片" title="拖动纵向拉伸（不保持比例）"></button>
+          <button class="image-selection-handle image-selection-edge" type="button" data-image-handle="e" aria-label="横向拉伸图片" title="拖动横向拉伸（不保持比例）"></button>
+          <button class="image-selection-handle image-selection-edge" type="button" data-image-handle="s" aria-label="纵向拉伸图片" title="拖动纵向拉伸（不保持比例）"></button>
+          <button class="image-selection-handle image-selection-edge" type="button" data-image-handle="w" aria-label="横向拉伸图片" title="拖动横向拉伸（不保持比例）"></button>
+          <div id="imageCropBox" class="image-crop-box hidden">
+            <button class="image-crop-handle" type="button" data-crop-handle="nw" aria-label="裁剪范围左上角"></button>
+            <button class="image-crop-handle" type="button" data-crop-handle="ne" aria-label="裁剪范围右上角"></button>
+            <button class="image-crop-handle" type="button" data-crop-handle="se" aria-label="裁剪范围右下角"></button>
+            <button class="image-crop-handle" type="button" data-crop-handle="sw" aria-label="裁剪范围左下角"></button>
+          </div>
         </div>
+      </div>
+
+      <div id="selectionGroup" class="selection-group hidden" aria-hidden="true">
+        <div id="selectionGroupFrame" class="selection-group-frame">
+          <span id="selectionGroupLabel" class="selection-group-label"></span>
+        </div>
+      </div>
+      <div id="selectionMarquee" class="selection-marquee hidden" aria-hidden="true"></div>
+      <div id="selectionToolbar" class="selection-toolbar glass hidden" role="group" aria-label="选区操作">
+        <span id="selectionStatus" class="selection-status"></span>
+        <button id="btnCropImage" class="selection-tool" type="button">裁剪</button>
+        <button id="btnCropApply" class="selection-tool selection-tool-primary hidden" type="button">完成裁剪</button>
+        <button id="btnCropCancel" class="selection-tool hidden" type="button">取消裁剪</button>
+        <button id="btnDeselect" class="selection-tool hidden" type="button">取消选择</button>
       </div>
 
       <aside id="quickPanel" class="quick-panel glass" aria-label="快捷调节">
@@ -240,6 +264,7 @@
                   <strong>Apple Pencil 压感</strong>
                   <small>关闭后，新画的笔迹使用固定粗细；已经画好的笔迹不会改变。</small>
                   <small id="pressureSourceHint" class="pressure-source">压感来源：Web 指针事件（浏览器预览或非原生环境）</small>
+                  <small id="pressureDiag" class="pressure-source pressure-diag">力度读数：等待书写…</small>
                 </div>
                 <button id="switchPressure" class="switch" type="button" role="switch" aria-checked="true" aria-label="压感"><span></span></button>
               </div>
@@ -308,7 +333,7 @@
               <p>笔记只保存在这个浏览器里，不会上传到任何服务器。清理 Safari 网站数据会删除笔记，请定期用「设置 → 导出与备份」保存文件。</p>
             </div>
             <button id="btnClearAll" class="btn danger wide" type="button">清除全部数据</button>
-            <p class="version">墨界 Inkverse v2.2.0 · MIT 开源</p>
+            <p class="version">墨界 Inkverse v2.3.0 · MIT 开源</p>
           </section>
         </div>
       </aside>

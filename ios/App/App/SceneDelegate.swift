@@ -55,7 +55,7 @@ final class InkverseBridgeViewController: CAPBridgeViewController {
 /// reads the pencil's force (and its normalized value) while the WebView keeps
 /// handling all pointer input as usual. `requiresExclusiveTouchType = false`
 /// also keeps fingers usable while the Pencil is down.
-final class PencilForceObserver: UIGestureRecognizer {
+final class PencilForceObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
     private weak var webView: WKWebView?
     private var lastForce: Double = 0
     private var lastSentAt: CFTimeInterval = 0
@@ -64,6 +64,11 @@ final class PencilForceObserver: UIGestureRecognizer {
         self.webView = webView
         super.init(target: nil, action: nil)
         requiresExclusiveTouchType = false
+        allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            NSNumber(value: UITouch.TouchType.direct.rawValue)
+        ]
+        delegate = self
         cancelsTouchesInView = false
         delaysTouchesBegan = false
         delaysTouchesEnded = false
@@ -73,7 +78,11 @@ final class PencilForceObserver: UIGestureRecognizer {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func sendForce(_ phase: String, touches: Set<UITouch>) {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    private func sendForce(_ phase: String, touches: Set<UITouch>, event: UIEvent) {
         guard let webView = webView else { return }
         guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
         let now = CACurrentMediaTime()
@@ -82,8 +91,13 @@ final class PencilForceObserver: UIGestureRecognizer {
         }
         lastSentAt = now
 
-        let maximum = touch.maximumPossibleForce > 0 ? touch.maximumPossibleForce : 4.1667
-        let rawForce = Double(touch.force)
+        // Coalesced samples carry the most recent pen force at 240 Hz. Using
+        // the latest sample avoids feeding a stale value when several Pencil
+        // events are folded into one UIKit callback.
+        let coalesced = event.coalescedTouches(for: touch) ?? [touch]
+        let latest = coalesced.last ?? touch
+        let maximum = latest.maximumPossibleForce > 0 ? latest.maximumPossibleForce : 4.1667
+        let rawForce = Double(latest.force)
         if phase == "began" || phase == "moved" {
             let normalized = rawForce > 0 ? min(1.0, max(0.02, rawForce / Double(maximum))) : 0.02
             lastForce = normalized
@@ -97,18 +111,18 @@ final class PencilForceObserver: UIGestureRecognizer {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        sendForce("began", touches: touches)
+        sendForce("began", touches: touches, event: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        sendForce("moved", touches: touches)
+        sendForce("moved", touches: touches, event: event)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        sendForce("ended", touches: touches)
+        sendForce("ended", touches: touches, event: event)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        sendForce("ended", touches: touches)
+        sendForce("ended", touches: touches, event: event)
     }
 }

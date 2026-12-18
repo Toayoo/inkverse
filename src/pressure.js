@@ -64,3 +64,18 @@ export function usableNativeForce(native, now = 0, options = {}) {
   if (!Number.isFinite(native.lastAt) || now - native.lastAt > maxAge) return null;
   return validPressure(native.force);
 }
+
+/**
+ * Same freshness rules, but for a reading captured from a DOM TouchEvent.
+ * Safari exposes Apple Pencil / stylus force through `Touch.force` even when
+ * PointerEvent.pressure is constant, so this is a valuable secondary source.
+ */
+export function usableTouchForce(touch, now = 0, options = {}) {
+  if (!touch || touch.gotTouch !== true) return null;
+  const phase = touch.phase;
+  if (phase !== 'began' && phase !== 'moved' && phase !== 'ended') return null;
+  if (options.allowEnded !== true && phase === 'ended') return null;
+  const maxAge = Number.isFinite(options.maxAge) ? options.maxAge : 220;
+  if (!Number.isFinite(touch.lastAt) || now - touch.lastAt > maxAge) return null;
+  return validPressure(touch.force);
+}

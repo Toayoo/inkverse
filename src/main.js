@@ -10,11 +10,14 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import {
+  boundsIntersect,
   clamp,
   clampZoom,
   fitCameraToBounds,
   makeId,
   screenToWorld,
+  strokePointBounds,
+  unionBounds,
   viewWorldRect,
   zoomAroundScreen
 } from './geometry.js';
@@ -26,6 +29,7 @@ import {
   duplicateNotebook,
   getActiveLayer,
   getLayer,
+  imageBounds,
   nextImageLayerName,
   nextLayerName,
   normalizeCamera,
@@ -36,6 +40,7 @@ import {
   SceneRenderer,
   clearFillImageCache,
   drawBrushPreview,
+  invalidateStrokeRenderCache,
   preloadFillImages,
   registerFillImage,
   renderInkMask,
@@ -56,7 +61,7 @@ import { ColorWheel } from './color-wheel.js';
 import { buildFillPatchRGBA, floodFillRegion, FILL_ALPHA_THRESHOLD } from './fill.js';
 import { recognizeShape, shapePivot } from './shapes.js';
 import { hitTestStroke } from './erase.js';
-import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce } from './pressure.js';
+import { applyPressureGain, chooseEventPressure, penPressureOrNull, usableNativeForce, usableTouchForce } from './pressure.js';
 
 /* ------------------------------------------------------------------ */
 /* Elements                                                            */
@@ -79,6 +84,17 @@ const dom = {
   imagePicker: $('#imagePicker'),
   imageSelection: $('#imageSelection'),
   imageSelectionFrame: $('#imageSelectionFrame'),
+  imageCropBox: $('#imageCropBox'),
+  selectionGroup: $('#selectionGroup'),
+  selectionGroupFrame: $('#selectionGroupFrame'),
+  selectionGroupLabel: $('#selectionGroupLabel'),
+  selectionMarquee: $('#selectionMarquee'),
+  selectionToolbar: $('#selectionToolbar'),
+  selectionStatus: $('#selectionStatus'),
+  btnCropImage: $('#btnCropImage'),
+  btnCropApply: $('#btnCropApply'),
+  btnCropCancel: $('#btnCropCancel'),
+  btnDeselect: $('#btnDeselect'),
   selectToolButton: null,
   brushBar: $('#brushBar'),
   toolButtons: [],
@@ -147,6 +163,7 @@ const dom = {
   pressureStrengthValue: $('#pressureStrengthValue'),
   pressureStrengthField: $('#pressureStrengthField'),
   pressureSourceHint: $('#pressureSourceHint'),
+  pressureDiag: $('#pressureDiag'),
   switchShapeRecognition: $('#switchShapeRecognition'),
   shapeHold: $('#shapeHold'),
   shapeHoldValue: $('#shapeHoldValue'),
@@ -254,6 +271,11 @@ let exportBusyLabel = '';
 let imageSelectMode = false;
 let selectedImageRef = null;
 let imageDrag = null;
+let selectionGroup = null;
+let marquee = null;
+let cropState = null;
+let cropDrag = null;
+let pressureUiTimer = 0;
 
 /**
  * Native iOS pressure bridge. The Swift shell forwards normalized
@@ -268,7 +290,7 @@ const nativePressureState = {
   lastAt: -Infinity,
   raw: 0,
   max: 0,
-  lastSource: 'web'
+  lastSource: 'none'
 };
 
 if (typeof window !== 'undefined') {
@@ -283,11 +305,114 @@ if (typeof window !== 'undefined') {
     nativePressureState.raw = Number.isFinite(Number(raw)) ? Number(raw) : 0;
     nativePressureState.max = Number.isFinite(Number(maxForce)) ? Number(maxForce) : 0;
     if (Number.isFinite(value)) {
-      nativePressureState.force = clamp(value, 0.02, 1);
+      const normalized = clamp(value, 0.02, 1);
+      nativePressureState.force = normalized;
+      recordForceSample('native', normalized);
     }
-    if (nextPhase !== 'ended') nativePressureState.lastSource = 'native';
-    updatePressureSourceUI();
+    schedulePressureUI();
   };
+}
+
+/**
+ * Secondary force source: WebKit's DOM TouchEvent. Safari exposes Pencil /
+ * stylus force through `Touch.force` even when PointerEvent.pressure is flat.
+ */
+const touchPressureState = {
+  gotTouch: false,
+  force: 0.5,
+  phase: 'idle',
+  lastAt: -Infinity,
+  raw: 0
+};
+
+/**
+ * Rolling per-source diagnostics. Values are normalized 0..1 before being
+ * recorded. `capable` means we have actually seen the source vary; a stylus
+ * whose force is a fixed constant will never become capable and should not
+ * mask another source that does vary.
+ */
+const forceStats = {
+  native: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 },
+  touch: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 },
+  web: { seen: 0, min: 1, max: 0, last: null, capable: false, windowStart: 0 }
+};
+
+function recordForceSample(source, force) {
+  const stats = forceStats[source];
+  const value = Number(force);
+  if (!stats || !Number.isFinite(value) || value <= 0) return;
+  const normalized = clamp(value, 0.02, 1);
+  const now = performance.now();
+  if (!stats.seen || now - stats.windowStart > 1200) {
+    stats.windowStart = now;
+    stats.min = normalized;
+    stats.max = normalized;
+    stats.seen = 1;
+  } else {
+    stats.min = Math.min(stats.min, normalized);
+    stats.max = Math.max(stats.max, normalized);
+    stats.seen += 1;
+  }
+  stats.last = normalized;
+  if (stats.max - stats.min >= 0.025) stats.capable = true;
+}
+
+function schedulePressureUI() {
+  if (pressureUiTimer) return;
+  pressureUiTimer = setTimeout(() => {
+    pressureUiTimer = 0;
+    updatePressureSourceUI();
+  }, 80);
+}
+
+function normalizeDomTouchForce(force) {
+  const value = Number(force);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  // W3C Touch.force is normalized 0..1; tolerate raw-force WebKit builds too.
+  const normalized = value > 1.05 ? value / 4.1667 : value;
+  return clamp(normalized, 0.02, 1);
+}
+
+function onTouchForceEvent(event) {
+  const all = [];
+  if (event.touches) for (const item of event.touches) all.push(item);
+  if (event.changedTouches) for (const item of event.changedTouches) all.push(item);
+  if (!all.length) return;
+  let chosen = null;
+  for (const item of all) {
+    if (item && item.touchType === 'stylus') {
+      chosen = item;
+      break;
+    }
+  }
+  if (!chosen) {
+    for (const item of all) {
+      if (!item) continue;
+      // Some WebKit builds omit touchType. Only accept a positive force then.
+      if (item.touchType === undefined && Number.isFinite(item.force) && item.force > 0.001) {
+        if (!chosen || item.force > chosen.force) chosen = item;
+      }
+    }
+  }
+  const isEnd = event.type === 'touchend' || event.type === 'touchcancel';
+  if (!chosen) return;
+  const now = performance.now();
+  if (isEnd) {
+    touchPressureState.gotTouch = true;
+    touchPressureState.phase = 'ended';
+    touchPressureState.lastAt = now;
+    schedulePressureUI();
+    return;
+  }
+  const normalized = normalizeDomTouchForce(chosen.force);
+  if (normalized === null) return;
+  touchPressureState.gotTouch = true;
+  touchPressureState.raw = Number(chosen.force) || 0;
+  touchPressureState.force = normalized;
+  touchPressureState.phase = event.type === 'touchstart' ? 'began' : 'moved';
+  touchPressureState.lastAt = now;
+  recordForceSample('touch', normalized);
+  schedulePressureUI();
 }
 
 /* ------------------------------------------------------------------ */
@@ -944,8 +1069,8 @@ function buildBrushBar() {
   const selectButton = document.createElement('button');
   selectButton.type = 'button';
   selectButton.className = 'brush-quick brush-quick-select';
-  selectButton.title = '选择图片：点按图片后拖动移动、拖角缩放、拖上方圆点旋转';
-  selectButton.setAttribute('aria-label', '选择图片');
+  selectButton.title = '选择：点图片可移动/缩放/旋转；用 Pencil 或鼠标在空白处拖出选框，可多选并移动笔迹';
+  selectButton.setAttribute('aria-label', '选择工具');
   selectButton.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-select"></use></svg><span class="quick-label">选择</span>';
   selectButton.addEventListener('click', () => {
     if (mode !== 'idle') return;
@@ -953,12 +1078,9 @@ function buildBrushBar() {
       setImageSelectMode(false);
       return;
     }
-    if (!note || !note.layers.some((layer) => layer.visible && layer.images && layer.images.length)) {
-      toast('还没有图片可以选：先用右上角图片按钮插入一张图片', 2800);
-      return;
-    }
+    if (!note) return;
     setImageSelectMode(true);
-    toast('选择：点按图片后拖动移动 · 拖角缩放 · 拖上方圆点旋转；选一支笔即可退出', 3200);
+    toast('选择：点图片调整；用 Pencil/鼠标在空白处拖出选框，可多选并移动笔迹；选一支笔退出', 3400);
   });
   dom.selectToolButton = selectButton;
   dom.brushBar.append(selectButton);
@@ -1403,11 +1525,7 @@ function selectLayer(id) {
   if (!note || !note.layers.some((layer) => layer.id === id)) return;
   if (note.activeLayerId === id) return;
   note.activeLayerId = id;
-  if (selectedImageRef && selectedImageRef.layerId !== id) {
-    selectedImageRef = null;
-    imageDrag = null;
-    updateImageSelectionUI();
-  }
+  if (selectedImageRef || selectionGroup || cropState) clearSelectionState();
   updateLayerUI();
   scheduleSave(450, { silent: true });
 }
@@ -1606,7 +1724,7 @@ function insertImageLayer(prepared) {
   });
   afterLayerMutation();
   selectImageObject(layer, image);
-  toast(`已插入图片「${layer.name}」· 拖动移动，拖角缩放，拖上方圆点旋转；选一支笔即可退出选择`, 3600);
+  toast(`已插入图片「${layer.name}」· 拖动移动，四角等比、四边拉伸、上方旋转；下方工具条可裁剪`, 3600);
 }
 
 async function insertImageFromFile(file) {
@@ -1639,7 +1757,7 @@ async function insertImageFromFile(file) {
 /* Image selection & transform                                         */
 /* ------------------------------------------------------------------ */
 
-function getSelectedImageEntry() {
+﻿function getSelectedImageEntry() {
   if (!note || !selectedImageRef) return null;
   const layer = getLayer(note, selectedImageRef.layerId);
   if (!layer) return null;
@@ -1673,34 +1791,199 @@ function hitTestImageAt(world) {
   return null;
 }
 
-function updateImageSelectionUI() {
-  const root = dom.imageSelection;
-  const frame = dom.imageSelectionFrame;
+function getSelectionGroupEntries() {
+  if (!note || !selectionGroup || !Array.isArray(selectionGroup.items)) return [];
+  const entries = [];
+  for (const item of selectionGroup.items) {
+    const layer = getLayer(note, item.layerId);
+    if (!layer || !layer.visible) continue;
+    if (item.kind === 'image') {
+      const image = (layer.images || []).find((entry) => entry.id === item.imageId);
+      if (image) entries.push({ kind: 'image', layer, layerId: layer.id, image, imageId: image.id });
+    } else if (item.kind === 'stroke') {
+      const stroke = (layer.strokes || []).find((entry) => entry.id === item.strokeId);
+      if (stroke) entries.push({ kind: 'stroke', layer, layerId: layer.id, stroke, strokeId: stroke.id });
+    }
+  }
+  return entries;
+}
+
+function selectionGroupBounds() {
+  let bounds = null;
+  for (const entry of getSelectionGroupEntries()) {
+    const itemBounds = entry.kind === 'image' ? imageBounds(entry.image) : strokePointBounds(entry.stroke);
+    if (itemBounds) bounds = unionBounds(bounds, itemBounds);
+  }
+  return bounds;
+}
+
+function selectionCounts(entries) {
+  let strokes = 0;
+  let images = 0;
+  for (const entry of entries) {
+    if (entry.kind === 'image') images += 1;
+    else strokes += 1;
+  }
+  return { strokes, images };
+}
+
+function clearSelectionState() {
+  selectedImageRef = null;
+  selectionGroup = null;
+  cropState = null;
+  cropDrag = null;
+  marquee = null;
+  imageDrag = null;
+  if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
+  updateImageSelectionUI();
+}
+
+function setSelectionItems(items) {
+  selectedImageRef = null;
+  selectionGroup = null;
+  cropState = null;
+  cropDrag = null;
+  marquee = null;
+  imageDrag = null;
+  if (!items || !items.length) {
+    updateImageSelectionUI();
+    return;
+  }
+  if (items.length === 1 && items[0].kind === 'image') {
+    selectedImageRef = { layerId: items[0].layerId, imageId: items[0].imageId };
+  } else {
+    selectionGroup = { items: items.map((item) => ({ ...item })) };
+  }
+  imageSelectMode = true;
+  dom.stage.classList.add('select-mode');
+  updateImageSelectionUI();
+  updateToolRail();
+}
+
+function updateSelectionGroupUI() {
+  const root = dom.selectionGroup;
+  const frame = dom.selectionGroupFrame;
   if (!root || !frame) return;
-  const entry = imageSelectMode ? getSelectedImageEntry() : null;
-  if (!entry || !entry.layer.visible) {
+  if (!imageSelectMode || selectedImageRef || cropState || !selectionGroup) {
     root.classList.add('hidden');
     return;
   }
-  const { image } = entry;
+  const bounds = selectionGroupBounds();
+  if (!bounds) {
+    root.classList.add('hidden');
+    return;
+  }
   const zoom = camera.zoom;
-  const width = image.width * zoom;
-  const height = image.height * zoom;
-  const cx = (image.x + image.width / 2 - camera.x) * zoom + renderer.cssW / 2;
-  const cy = (image.y + image.height / 2 - camera.y) * zoom + renderer.cssH / 2;
+  const x = (bounds[0] - camera.x) * zoom + renderer.cssW / 2;
+  const y = (bounds[1] - camera.y) * zoom + renderer.cssH / 2;
+  const width = (bounds[2] - bounds[0]) * zoom;
+  const height = (bounds[3] - bounds[1]) * zoom;
   root.classList.remove('hidden');
-  frame.style.left = `${cx - width / 2}px`;
-  frame.style.top = `${cy - height / 2}px`;
+  frame.style.left = `${x}px`;
+  frame.style.top = `${y}px`;
   frame.style.width = `${Math.max(1, width)}px`;
   frame.style.height = `${Math.max(1, height)}px`;
-  frame.style.transform = `rotate(${Number.isFinite(image.rotation) ? image.rotation : 0}rad)`;
+  if (dom.selectionGroupLabel) {
+    const entries = getSelectionGroupEntries();
+    const { strokes, images } = selectionCounts(entries);
+    dom.selectionGroupLabel.textContent = `已选 ${entries.length} 项${images ? ` · ${images} 张图片` : ''}${strokes ? ` · ${strokes} 笔` : ''}`;
+  }
+}
+
+function updateSelectionToolbar() {
+  const bar = dom.selectionToolbar;
+  if (!bar) return;
+  const show = imageSelectMode && (cropState || selectedImageRef || selectionGroup);
+  if (!show) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const cropping = !!cropState;
+  dom.btnCropApply?.classList.toggle('hidden', !cropping);
+  dom.btnCropCancel?.classList.toggle('hidden', !cropping);
+  dom.btnCropImage?.classList.toggle('hidden', cropping || !(selectedImageRef && !selectionGroup));
+  dom.btnDeselect?.classList.toggle('hidden', cropping || !(selectedImageRef || selectionGroup));
+  if (!dom.selectionStatus) return;
+  if (cropping) {
+    dom.selectionStatus.textContent = '裁剪：拖动四角调整保留区域';
+  } else if (selectedImageRef) {
+    dom.selectionStatus.textContent = '图片：拖动移动 · 四角等比缩放 · 四边拉伸 · 上方圆点旋转';
+  } else {
+    const entries = getSelectionGroupEntries();
+    const { strokes, images } = selectionCounts(entries);
+    dom.selectionStatus.textContent = `已选 ${entries.length} 项${images ? `（${images} 张图片` : '（'}${images && strokes ? '，' : ''}${strokes ? `${strokes} 笔` : ''}）· 拖动选区移动`;
+  }
+}
+
+function updateImageSelectionUI() {
+  const root = dom.imageSelection;
+  const frame = dom.imageSelectionFrame;
+  const cropBox = dom.imageCropBox;
+  if (root && frame) {
+    const entry = imageSelectMode ? getSelectedImageEntry() : null;
+    if (!entry || !entry.layer.visible) {
+      root.classList.add('hidden');
+      root.classList.remove('is-cropping');
+      if (cropBox) cropBox.classList.add('hidden');
+    } else {
+      const { image } = entry;
+      const zoom = camera.zoom;
+      const width = image.width * zoom;
+      const height = image.height * zoom;
+      const cx = (image.x + image.width / 2 - camera.x) * zoom + renderer.cssW / 2;
+      const cy = (image.y + image.height / 2 - camera.y) * zoom + renderer.cssH / 2;
+      root.classList.remove('hidden');
+      frame.style.left = `${cx - width / 2}px`;
+      frame.style.top = `${cy - height / 2}px`;
+      frame.style.width = `${Math.max(1, width)}px`;
+      frame.style.height = `${Math.max(1, height)}px`;
+      frame.style.transform = `rotate(${Number.isFinite(image.rotation) ? image.rotation : 0}rad)`;
+      const cropping = !!cropState && cropState.imageId === image.id && cropState.layerId === entry.layer.id;
+      root.classList.toggle('is-cropping', cropping);
+      if (cropBox) {
+        cropBox.classList.toggle('hidden', !cropping);
+        if (cropping) {
+          const rect = cropState.rect;
+          cropBox.style.left = `${rect.x * 100}%`;
+          cropBox.style.top = `${rect.y * 100}%`;
+          cropBox.style.width = `${rect.w * 100}%`;
+          cropBox.style.height = `${rect.h * 100}%`;
+        }
+      }
+    }
+  }
+  updateSelectionGroupUI();
+  updateSelectionToolbar();
 }
 
 function validateImageSelection() {
-  if (selectedImageRef && !getSelectedImageEntry()) {
+  const selectedEntry = getSelectedImageEntry();
+  if (selectedImageRef && (!selectedEntry || !selectedEntry.layer.visible)) {
     selectedImageRef = null;
     imageDrag = null;
   }
+  if (selectionGroup) {
+    const items = getSelectionGroupEntries().map((entry) => (
+      entry.kind === 'image'
+        ? { kind: 'image', layerId: entry.layer.id, imageId: entry.image.id }
+        : { kind: 'stroke', layerId: entry.layer.id, strokeId: entry.stroke.id }
+    ));
+    if (!items.length) {
+      selectionGroup = null;
+      imageDrag = null;
+    } else if (items.length !== selectionGroup.items.length) {
+      selectionGroup = { items };
+    }
+  }
+  if (cropState) {
+    const entry = getSelectedImageEntry();
+    if (!entry || entry.image.id !== cropState.imageId || entry.layer.id !== cropState.layerId) {
+      cropState = null;
+      cropDrag = null;
+    }
+  }
+  if (marquee && !imageSelectMode) marquee = null;
   updateImageSelectionUI();
 }
 
@@ -1713,6 +1996,10 @@ function setImageSelectMode(next) {
     hideCursorRing();
   } else {
     imageDrag = null;
+    marquee = null;
+    cropDrag = null;
+    cropState = null;
+    if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
   }
   imageSelectMode = active;
   dom.stage.classList.toggle('select-mode', imageSelectMode);
@@ -1724,6 +2011,11 @@ function setImageSelectMode(next) {
 function selectImageObject(layer, image) {
   if (!note || !layer || !image || mode !== 'idle') return;
   selectedImageRef = { layerId: layer.id, imageId: image.id };
+  selectionGroup = null;
+  cropState = null;
+  cropDrag = null;
+  marquee = null;
+  imageDrag = null;
   imageSelectMode = true;
   dom.stage.classList.add('select-mode');
   hideCursorRing();
@@ -1759,6 +2051,9 @@ function beginImageDrag(kind, event, layer, image, world) {
   const center = { x: image.x + image.width / 2, y: image.y + image.height / 2 };
   const vx = world.x - center.x;
   const vy = world.y - center.y;
+  const rotation = Number.isFinite(image.rotation) ? image.rotation : 0;
+  const cos = Math.cos(-rotation);
+  const sin = Math.sin(-rotation);
   imageDrag = {
     kind,
     pointerId: event.pointerId,
@@ -1767,10 +2062,62 @@ function beginImageDrag(kind, event, layer, image, world) {
     before: snapshotImageState(image),
     startWorld: { x: world.x, y: world.y },
     center,
+    rotation,
+    startLocal: { x: vx * cos - vy * sin, y: vx * sin + vy * cos },
     startDistance: Math.hypot(vx, vy),
     startAngle: Math.atan2(vy, vx),
     moved: false
   };
+}
+
+function snapshotGroupDragItems(entries) {
+  return entries.map((entry) => (
+    entry.kind === 'image'
+      ? { kind: 'image', image: entry.image, before: snapshotImageState(entry.image) }
+      : { kind: 'stroke', stroke: entry.stroke, before: entry.stroke.points.slice() }
+  ));
+}
+
+function applyGroupDragSnapshot(snapshotItems) {
+  for (const item of snapshotItems) {
+    if (item.kind === 'image') {
+      restoreImageState(item.image, item.state);
+    } else {
+      item.stroke.points = item.points.slice();
+      invalidateStrokeRenderCache(item.stroke);
+    }
+  }
+}
+
+function beginGroupMoveDrag(event) {
+  if (!note || mode !== 'idle') return false;
+  if (imageDrag || cropState) return false;
+  const entries = getSelectionGroupEntries();
+  if (!entries.length) return false;
+  refreshStageRect();
+  const point = localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  imageDrag = {
+    kind: 'group-move',
+    pointerId: event.pointerId,
+    startWorld: { x: world.x, y: world.y },
+    items: snapshotGroupDragItems(entries),
+    moved: false
+  };
+  return true;
+}
+
+function onSelectionGroupPointerDown(event) {
+  if (!note || mode !== 'idle' || !imageSelectMode || imageDrag || cropState) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!beginGroupMoveDrag(event)) return;
+  try {
+    dom.selectionGroupFrame.setPointerCapture(event.pointerId);
+  } catch {
+    // Window-level pointer events still finish the move.
+  }
 }
 
 function updateImageDrag(event) {
@@ -1779,6 +2126,31 @@ function updateImageDrag(event) {
   refreshStageRect();
   const point = localPointFromEvent(event);
   const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  if (d.kind === 'group-move') {
+    const dx = world.x - d.startWorld.x;
+    const dy = world.y - d.startWorld.y;
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6 && !d.moved) return false;
+    d.moved = true;
+    for (const item of d.items) {
+      if (item.kind === 'image') {
+        item.image.x = item.before.x + dx;
+        item.image.y = item.before.y + dy;
+      } else {
+        const points = item.stroke.points;
+        const before = item.before;
+        for (let i = 0; i + 2 < points.length; i += 3) {
+          points[i] = before[i] + dx;
+          points[i + 1] = before[i + 1] + dy;
+        }
+        invalidateStrokeRenderCache(item.stroke);
+      }
+    }
+    note.updatedAt = Date.now();
+    displayDirty = true;
+    requestFrame();
+    updateImageSelectionUI();
+    return true;
+  }
   const image = d.image;
   const before = d.before;
   let changed = false;
@@ -1788,25 +2160,49 @@ function updateImageDrag(event) {
     if (Math.abs(nx - image.x) > 1e-6 || Math.abs(ny - image.y) > 1e-6) changed = true;
     image.x = nx;
     image.y = ny;
-  } else if (d.kind === 'scale') {
+  } else if (d.kind === 'scale' || d.kind === 'scale-x' || d.kind === 'scale-y') {
     const vx = world.x - d.center.x;
     const vy = world.y - d.center.y;
-    const dist = Math.hypot(vx, vy);
-    if (d.startDistance > 1e-4 && dist > 1e-4) {
-      const zoom = camera.zoom || 1;
-      const minDim = Math.min(before.width, before.height);
-      const maxDim = Math.max(before.width, before.height);
-      const minScale = Math.min(1, (20 / zoom) / Math.max(1e-4, minDim));
-      const maxScale = Math.max(1, (14000 / zoom) / Math.max(1e-4, maxDim));
-      const ratio = clamp(dist / d.startDistance, minScale, maxScale);
-      const width = before.width * ratio;
-      const height = before.height * ratio;
-      if (Math.abs(width - image.width) > 1e-6 || Math.abs(height - image.height) > 1e-6) changed = true;
-      image.width = width;
-      image.height = height;
-      image.x = d.center.x - width / 2;
-      image.y = d.center.y - height / 2;
+    const cos = Math.cos(-d.rotation);
+    const sin = Math.sin(-d.rotation);
+    const localX = vx * cos - vy * sin;
+    const localY = vx * sin + vy * cos;
+    const zoom = camera.zoom || 1;
+    let width = before.width;
+    let height = before.height;
+    if (d.kind === 'scale') {
+      const dist = Math.hypot(vx, vy);
+      if (d.startDistance > 1e-4 && dist > 1e-4) {
+        const minDim = Math.min(before.width, before.height);
+        const maxDim = Math.max(before.width, before.height);
+        const minScale = Math.min(1, (20 / zoom) / Math.max(1e-4, minDim));
+        const maxScale = Math.max(1, (14000 / zoom) / Math.max(1e-4, maxDim));
+        const ratio = clamp(dist / d.startDistance, minScale, maxScale);
+        width = before.width * ratio;
+        height = before.height * ratio;
+      }
+    } else if (d.kind === 'scale-x') {
+      const start = Math.abs(d.startLocal.x);
+      if (start > 1e-4) {
+        const minScale = Math.min(1, (20 / zoom) / Math.max(1e-4, before.width));
+        const maxScale = Math.max(1, (14000 / zoom) / Math.max(1e-4, before.width));
+        const ratio = clamp(Math.abs(localX) / start, minScale, maxScale);
+        width = before.width * ratio;
+      }
+    } else {
+      const start = Math.abs(d.startLocal.y);
+      if (start > 1e-4) {
+        const minScale = Math.min(1, (20 / zoom) / Math.max(1e-4, before.height));
+        const maxScale = Math.max(1, (14000 / zoom) / Math.max(1e-4, before.height));
+        const ratio = clamp(Math.abs(localY) / start, minScale, maxScale);
+        height = before.height * ratio;
+      }
     }
+    if (Math.abs(width - image.width) > 1e-6 || Math.abs(height - image.height) > 1e-6) changed = true;
+    image.width = width;
+    image.height = height;
+    image.x = d.center.x - width / 2;
+    image.y = d.center.y - height / 2;
   } else if (d.kind === 'rotate') {
     const angle = Math.atan2(world.y - d.center.y, world.x - d.center.x);
     const rotation = before.rotation + (angle - d.startAngle);
@@ -1826,6 +2222,36 @@ function endImageDrag(event = null, isCancel = false) {
   const d = imageDrag;
   if (!d) return false;
   if (!isCancel && event) updateImageDrag(event);
+  if (d.kind === 'group-move') {
+    const beforeSnapshot = d.items.map((item) => (
+      item.kind === 'image'
+        ? { kind: 'image', image: item.image, state: item.before }
+        : { kind: 'stroke', stroke: item.stroke, points: item.before.slice() }
+    ));
+    const afterSnapshot = d.items.map((item) => (
+      item.kind === 'image'
+        ? { kind: 'image', image: item.image, state: snapshotImageState(item.image) }
+        : { kind: 'stroke', stroke: item.stroke, points: item.stroke.points.slice() }
+    ));
+    imageDrag = null;
+    if (isCancel) {
+      applyGroupDragSnapshot(beforeSnapshot);
+      note.updatedAt = Date.now();
+      displayDirty = true;
+      requestFrame();
+      updateImageSelectionUI();
+    } else if (d.moved) {
+      pushHistory({
+        label: '移动选区',
+        undo: () => applyGroupDragSnapshot(beforeSnapshot),
+        redo: () => applyGroupDragSnapshot(afterSnapshot)
+      });
+      afterHistoryChange();
+    } else {
+      updateImageSelectionUI();
+    }
+    return true;
+  }
   const after = snapshotImageState(d.image);
   imageDrag = null;
   if (isCancel) {
@@ -1836,7 +2262,13 @@ function endImageDrag(event = null, isCancel = false) {
     updateImageSelectionUI();
   } else if (d.moved) {
     const before = d.before;
-    const label = d.kind === 'move' ? '移动图片' : d.kind === 'scale' ? '缩放图片' : '旋转图片';
+    const label = d.kind === 'move'
+      ? '移动图片'
+      : d.kind === 'rotate'
+        ? '旋转图片'
+        : d.kind === 'scale'
+          ? '缩放图片'
+          : '拉伸图片';
     pushHistory({
       label,
       undo: () => restoreImageState(d.image, before),
@@ -1850,13 +2282,25 @@ function endImageDrag(event = null, isCancel = false) {
 }
 
 function onImageSelectionPointerDown(event) {
-  if (!note || mode !== 'idle' || !imageSelectMode || imageDrag) return;
+  if (!note || mode !== 'idle' || !imageSelectMode || imageDrag || cropDrag) return;
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  if (cropState) {
+    const cropTarget = event.target instanceof Element ? event.target.closest('[data-crop-handle]') : null;
+    if (!cropTarget) return;
+    event.preventDefault();
+    event.stopPropagation();
+    startCropDrag(cropTarget.dataset.cropHandle, event);
+    return;
+  }
   const entry = getSelectedImageEntry();
   if (!entry) return;
-  if (event.pointerType === 'mouse' && event.button !== 0) return;
   const target = event.target instanceof Element ? event.target.closest('[data-image-handle]') : null;
   const handle = target ? target.dataset.imageHandle : 'move';
-  const kind = handle === 'rotate' ? 'rotate' : handle === 'move' ? 'move' : 'scale';
+  let kind = 'move';
+  if (handle === 'rotate') kind = 'rotate';
+  else if (handle === 'nw' || handle === 'ne' || handle === 'se' || handle === 'sw') kind = 'scale';
+  else if (handle === 'e' || handle === 'w') kind = 'scale-x';
+  else if (handle === 'n' || handle === 's') kind = 'scale-y';
   event.preventDefault();
   event.stopPropagation();
   refreshStageRect();
@@ -1869,6 +2313,322 @@ function onImageSelectionPointerDown(event) {
     // Window-level pointer events still finish the transform.
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Marquee selection (strokes + images)                                */
+/* ------------------------------------------------------------------ */
+
+function segmentIntersectsRect(x1, y1, x2, y2, rect) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  let t0 = 0;
+  let t1 = 1;
+  const p = [-dx, dx, -dy, dy];
+  const q = [x1 - rect[0], rect[2] - x1, y1 - rect[1], rect[3] - y1];
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(p[i]) < 1e-9) {
+      if (q[i] < 0) return false;
+    } else {
+      const ratio = q[i] / p[i];
+      if (p[i] < 0) t0 = Math.max(t0, ratio);
+      else t1 = Math.min(t1, ratio);
+      if (t0 > t1) return false;
+    }
+  }
+  return true;
+}
+
+function strokeIntersectsRect(stroke, rect) {
+  if (!stroke || !Array.isArray(stroke.points) || stroke.points.length < 3) return false;
+  const bounds = strokePointBounds(stroke);
+  if (!bounds || !boundsIntersect(bounds, rect)) return false;
+  const points = stroke.points;
+  for (let i = 0; i + 2 < points.length; i += 3) {
+    if (points[i] >= rect[0] && points[i] <= rect[2] && points[i + 1] >= rect[1] && points[i + 1] <= rect[3]) return true;
+  }
+  for (let i = 0; i + 5 < points.length; i += 3) {
+    if (segmentIntersectsRect(points[i], points[i + 1], points[i + 3], points[i + 4], rect)) return true;
+  }
+  return false;
+}
+
+function collectMarqueeItems(rect) {
+  const items = [];
+  if (!note) return items;
+  for (const layer of note.layers) {
+    if (!layer.visible || layer.opacity <= 0.001) continue;
+    for (const stroke of layer.strokes) {
+      if (strokeIntersectsRect(stroke, rect)) items.push({ kind: 'stroke', layerId: layer.id, strokeId: stroke.id });
+    }
+    for (const image of layer.images || []) {
+      if (boundsIntersect(imageBounds(image), rect)) items.push({ kind: 'image', layerId: layer.id, imageId: image.id });
+    }
+  }
+  return items;
+}
+
+function startMarquee(event, point) {
+  refreshStageRect();
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  marquee = {
+    pointerId: event.pointerId,
+    startX: point.x,
+    startY: point.y,
+    startWorld: { x: world.x, y: world.y },
+    currentWorld: { x: world.x, y: world.y },
+    moved: false
+  };
+}
+
+function updateMarquee(event, pointOverride = null) {
+  const m = marquee;
+  if (!m || event.pointerId !== m.pointerId) return false;
+  const point = pointOverride || localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  m.currentWorld = { x: world.x, y: world.y };
+  const dx = point.x - m.startX;
+  const dy = point.y - m.startY;
+  if (!m.moved) {
+    if (Math.hypot(dx, dy) < 4) return false;
+    m.moved = true;
+    selectedImageRef = null;
+    selectionGroup = null;
+    cropState = null;
+    cropDrag = null;
+    imageDrag = null;
+    updateImageSelectionUI();
+  }
+  const x = Math.min(m.startX, point.x);
+  const y = Math.min(m.startY, point.y);
+  if (dom.selectionMarquee) {
+    dom.selectionMarquee.classList.remove('hidden');
+    dom.selectionMarquee.style.left = `${x}px`;
+    dom.selectionMarquee.style.top = `${y}px`;
+    dom.selectionMarquee.style.width = `${Math.max(1, Math.abs(dx))}px`;
+    dom.selectionMarquee.style.height = `${Math.max(1, Math.abs(dy))}px`;
+  }
+  return true;
+}
+
+function endMarquee(event, isCancel = false) {
+  const m = marquee;
+  if (!m) return false;
+  if (!isCancel && event) updateMarquee(event);
+  const moved = m.moved;
+  const endWorld = { ...m.currentWorld };
+  marquee = null;
+  if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
+  if (isCancel) {
+    updateImageSelectionUI();
+    return true;
+  }
+  if (!moved) {
+    clearSelectionState();
+    setImageSelectMode(false);
+    return true;
+  }
+  const rect = [
+    Math.min(m.startWorld.x, endWorld.x),
+    Math.min(m.startWorld.y, endWorld.y),
+    Math.max(m.startWorld.x, endWorld.x),
+    Math.max(m.startWorld.y, endWorld.y)
+  ];
+  const items = collectMarqueeItems(rect);
+  if (items.length) {
+    setSelectionItems(items);
+  } else {
+    selectedImageRef = null;
+    selectionGroup = null;
+    updateImageSelectionUI();
+    toast('选区内没有笔迹或图片', 1800);
+  }
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Image crop                                                          */
+/* ------------------------------------------------------------------ */
+
+function imageLocalNormalized(image, world) {
+  const cx = image.x + image.width / 2;
+  const cy = image.y + image.height / 2;
+  const rot = Number.isFinite(image.rotation) ? image.rotation : 0;
+  const cos = Math.cos(-rot);
+  const sin = Math.sin(-rot);
+  const dx = world.x - cx;
+  const dy = world.y - cy;
+  const lx = dx * cos - dy * sin;
+  const ly = dx * sin + dy * cos;
+  return {
+    u: lx / Math.max(1e-4, image.width) + 0.5,
+    v: ly / Math.max(1e-4, image.height) + 0.5
+  };
+}
+
+function beginCropMode() {
+  if (!note || mode !== 'idle') return;
+  if (!imageSelectMode || !selectedImageRef || selectionGroup) return;
+  const entry = getSelectedImageEntry();
+  if (!entry) return;
+  cropState = { layerId: entry.layer.id, imageId: entry.image.id, rect: { x: 0, y: 0, w: 1, h: 1 } };
+  cropDrag = null;
+  imageDrag = null;
+  updateImageSelectionUI();
+  toast('裁剪：拖动四角调整保留区域，然后点「完成裁剪」', 2600);
+}
+
+function cancelCropMode() {
+  if (!cropState) return;
+  cropState = null;
+  cropDrag = null;
+  updateImageSelectionUI();
+}
+
+function startCropDrag(handle, event) {
+  if (!cropState) return;
+  refreshStageRect();
+  cropDrag = {
+    pointerId: event.pointerId,
+    handle: String(handle || 'se'),
+    startRect: { ...cropState.rect }
+  };
+  try {
+    dom.imageSelectionFrame.setPointerCapture(event.pointerId);
+  } catch {
+    // Window-level pointer events still finish the crop adjustment.
+  }
+}
+
+function updateCropDrag(event) {
+  const d = cropDrag;
+  if (!d || event.pointerId !== d.pointerId) return false;
+  const entry = getSelectedImageEntry();
+  if (!entry || !cropState) return false;
+  refreshStageRect();
+  const point = localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  const local = imageLocalNormalized(entry.image, world);
+  const u = clamp(local.u, 0, 1);
+  const v = clamp(local.v, 0, 1);
+  const minSize = 0.08;
+  const start = d.startRect;
+  let left = start.x;
+  let top = start.y;
+  let right = start.x + start.w;
+  let bottom = start.y + start.h;
+  const handle = d.handle;
+  if (handle.includes('w')) left = clamp(u, 0, right - minSize);
+  if (handle.includes('e')) right = clamp(u, left + minSize, 1);
+  if (handle.includes('n')) top = clamp(v, 0, bottom - minSize);
+  if (handle.includes('s')) bottom = clamp(v, top + minSize, 1);
+  cropState.rect = { x: left, y: top, w: Math.max(minSize, right - left), h: Math.max(minSize, bottom - top) };
+  updateImageSelectionUI();
+  return true;
+}
+
+function endCropDrag(event = null, isCancel = false) {
+  if (!cropDrag) return false;
+  if (!isCancel && event) updateCropDrag(event);
+  cropDrag = null;
+  return true;
+}
+
+function applyImageStateWithData(image, state) {
+  restoreImageState(image, state);
+  image.data = state.data;
+}
+
+let cropApplying = false;
+
+async function applyCropMode() {
+  if (cropApplying || !cropState || !note || !selectedImageRef) return;
+  const entry = getSelectedImageEntry();
+  if (!entry) return;
+  const rect = { ...cropState.rect };
+  const image = entry.image;
+  if (rect.w >= 0.999 && rect.h >= 0.999) {
+    toast('裁剪范围没有变化', 1600);
+    return;
+  }
+  cropApplying = true;
+  if (dom.btnCropApply) dom.btnCropApply.disabled = true;
+  try {
+    const oldData = image.data;
+    const beforeState = { ...snapshotImageState(image), data: oldData };
+    const decoded = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('图片解码失败'));
+      img.src = oldData;
+    });
+    if (!note || !cropState || !selectedImageRef || selectedImageRef.imageId !== image.id) return;
+    const sx = Math.round(rect.x * decoded.naturalWidth);
+    const sy = Math.round(rect.y * decoded.naturalHeight);
+    const sw = Math.max(1, Math.min(decoded.naturalWidth - sx, Math.round(rect.w * decoded.naturalWidth)));
+    const sh = Math.max(1, Math.min(decoded.naturalHeight - sy, Math.round(rect.h * decoded.naturalHeight)));
+    const out = document.createElement('canvas');
+    out.width = sw;
+    out.height = sh;
+    const ctx = out.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    const keepAlpha = oldData.startsWith('data:image/png') || oldData.startsWith('data:image/webp') || oldData.startsWith('data:image/gif');
+    if (!keepAlpha) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, sw, sh);
+    }
+    ctx.drawImage(decoded, sx, sy, sw, sh, 0, 0, sw, sh);
+    let newData = keepAlpha ? out.toDataURL('image/png') : out.toDataURL('image/jpeg', 0.92);
+    if (newData.length > 20_000_000) {
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, sw, sh);
+      ctx.globalCompositeOperation = 'source-over';
+      newData = out.toDataURL('image/jpeg', 0.82);
+    }
+    if (!newData.startsWith('data:image/') || newData.length > 20_000_000) throw new Error('裁剪结果过大');
+    const cx = image.x + image.width / 2;
+    const cy = image.y + image.height / 2;
+    const rot = Number.isFinite(image.rotation) ? image.rotation : 0;
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const localCx = (rect.x + rect.w / 2 - 0.5) * image.width;
+    const localCy = (rect.y + rect.h / 2 - 0.5) * image.height;
+    const newWidth = image.width * rect.w;
+    const newHeight = image.height * rect.h;
+    image.width = newWidth;
+    image.height = newHeight;
+    image.x = cx + localCx * cos - localCy * sin - newWidth / 2;
+    image.y = cy + localCx * sin + localCy * cos - newHeight / 2;
+    image.rotation = rot;
+    image.data = newData;
+    const afterState = { ...snapshotImageState(image), data: newData };
+    cropState = null;
+    cropDrag = null;
+    registerFillImage(image, out);
+    pushHistory({
+      label: '裁剪图片',
+      undo: () => {
+        applyImageStateWithData(image, beforeState);
+        registerFillImage(image, decoded);
+      },
+      redo: () => {
+        applyImageStateWithData(image, afterState);
+        registerFillImage(image, out);
+      }
+    });
+    note.updatedAt = Date.now();
+    afterHistoryChange();
+    toast('已裁剪图片', 1600);
+  } catch (error) {
+    console.warn('裁剪图片失败', error);
+    toast('裁剪失败，请重试', 2400);
+  } finally {
+    cropApplying = false;
+    if (dom.btnCropApply) dom.btnCropApply.disabled = false;
+  }
+}
+
 
 function moveLayer(direction) {
   if (!note || mode !== 'idle') return;
@@ -2146,6 +2906,11 @@ function setActiveNotebook(target) {
   imageSelectMode = false;
   selectedImageRef = null;
   imageDrag = null;
+  selectionGroup = null;
+  marquee = null;
+  cropState = null;
+  cropDrag = null;
+  if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
   dom.stage.classList.remove('select-mode');
   setEyedropperActive(false);
   updateAllNotebookUI();
@@ -2934,40 +3699,42 @@ function onQuickColorWellClick() {
 /* Pointer input                                                       */
 /* ------------------------------------------------------------------ */
 
+function forceStatText(source, label) {
+  const stats = forceStats[source];
+  if (!stats.seen) return `${label} —`;
+  if (stats.max - stats.min > 0.004) {
+    return `${label} ${stats.min.toFixed(2)}–${stats.max.toFixed(2)}`;
+  }
+  return `${label} ${stats.last.toFixed(2)}（固定）`;
+}
+
 function updatePressureSourceUI() {
-  if (!dom.pressureSourceHint) return;
-  let text;
-  if (!settings.pressure) {
-    text = '压感已关闭：新笔迹使用固定粗细';
-  } else if (nativePressureState.lastSource === 'native') {
-    text = '压感来源：iPad 原生 Pencil 力度（已生效）';
-  } else if (nativePressureState.shell) {
-    text = '压感来源：原生外壳已连接，等待 Pencil 力度（当前回退到 Web 事件）';
-  } else {
-    text = '压感来源：Web 指针事件（浏览器预览或非原生环境）';
+  if (dom.pressureSourceHint) {
+    let text;
+    const source = nativePressureState.lastSource;
+    if (!settings.pressure) {
+      text = '压感已关闭：新笔迹使用固定粗细';
+    } else if (source === 'native') {
+      text = '压感来源：iPad 原生 Pencil 力度（已生效）';
+    } else if (source === 'touch') {
+      text = '压感来源：Touch 触控力度（已生效）';
+    } else if (source === 'web') {
+      text = nativePressureState.shell || touchPressureState.gotTouch
+        ? '压感来源：Web 指针事件（原生 / Touch 力度未变化或不可用）'
+        : '压感来源：Web 指针事件';
+    } else if (nativePressureState.shell) {
+      text = '压感来源：原生外壳已连接，等待 Pencil 书写';
+    } else {
+      text = '压感来源：等待书写';
+    }
+    dom.pressureSourceHint.textContent = text;
+    dom.pressureSourceHint.dataset.source = source;
   }
-  dom.pressureSourceHint.textContent = text;
-  dom.pressureSourceHint.dataset.source = nativePressureState.lastSource;
-}
-
-function nativeForceForPen(allowEnded = false) {
-  if (!settings.pressure) return null;
-  const force = usableNativeForce(nativePressureState, performance.now(), {
-    allowEnded,
-    maxAge: 240
-  });
-  if (force === null) return null;
-  if (nativePressureState.lastSource !== 'native') {
-    nativePressureState.lastSource = 'native';
-    updatePressureSourceUI();
+  if (dom.pressureDiag) {
+    const anyVarying = forceStats.native.capable || forceStats.touch.capable || forceStats.web.capable;
+    dom.pressureDiag.textContent = `力度读数：${forceStatText('native', '原生')} · ${forceStatText('touch', 'Touch')} · ${forceStatText('web', '指针')}`;
+    dom.pressureDiag.dataset.varying = anyVarying ? 'true' : 'false';
   }
-  return applyPressureGain(force, settings.pressureStrength);
-}
-
-function markWebPressureSource() {
-  if (nativePressureState.lastSource === 'web') return;
-  nativePressureState.lastSource = 'web';
-  updatePressureSourceUI();
 }
 
 function amplifiedPenPressure(event) {
@@ -2976,14 +3743,61 @@ function amplifiedPenPressure(event) {
   return applyPressureGain(pressure, settings.pressureStrength);
 }
 
+/**
+ * Pick the most credible force source per pen sample.
+ *
+ * A source that has actually varied (`capable`) always beats one that only
+ * produces a fixed value. This matters for third-party Apple-Pencil-style
+ * styluses: their UITouch.force or PointerEvent.pressure may be constant while
+ * Touch.force varies (or vice versa). Priority among varying sources is
+ * native > Touch > pointer; if nothing has varied yet we use the same order
+ * of available sources until a varying one is detected.
+ */
+function choosePenForceForEvent(event, allowEnded = false) {
+  if (!event || event.pointerType !== 'pen' || !settings.pressure) return null;
+  const webRaw = penPressureOrNull(event);
+  if (webRaw !== null) recordForceSample('web', webRaw);
+  const now = performance.now();
+  const candidates = [];
+  const add = (source, force) => {
+    if (force === null) return;
+    const stats = forceStats[source];
+    candidates.push({
+      source,
+      force,
+      range: stats.seen > 1 ? stats.max - stats.min : 0,
+      capable: stats.capable === true
+    });
+  };
+  add('native', usableNativeForce(nativePressureState, now, { allowEnded, maxAge: 240 }));
+  add('touch', usableTouchForce(touchPressureState, now, { allowEnded, maxAge: 240 }));
+  if (webRaw !== null) add('web', webRaw);
+  if (!candidates.length) return null;
+  const order = { native: 0, touch: 1, web: 2 };
+  const varying = candidates
+    .filter((item) => item.capable || item.range >= 0.025)
+    .sort((a, b) => order[a.source] - order[b.source] || b.range - a.range);
+  const chosen = varying.length
+    ? varying[0]
+    : candidates.slice().sort((a, b) => order[a.source] - order[b.source])[0];
+  if (nativePressureState.lastSource !== chosen.source) {
+    nativePressureState.lastSource = chosen.source;
+    schedulePressureUI();
+  }
+  return applyPressureGain(chosen.force, settings.pressureStrength);
+}
+
 function pressureForEvent(event, options = {}) {
   if (event && event.pointerType === 'pen' && settings.pressure) {
-    const native = nativeForceForPen(options.allowEnded === true);
-    if (native !== null) return native;
-    if (nativePressureState.shell) markWebPressureSource();
+    const chosenForce = choosePenForceForEvent(event, options.allowEnded === true);
+    if (chosenForce !== null) return chosenForce;
   }
   const chosen = chooseEventPressure(event, { enabled: settings.pressure, last: 0.3 });
   if (event && event.pointerType === 'pen' && settings.pressure) {
+    if (nativePressureState.lastSource !== 'web') {
+      nativePressureState.lastSource = 'web';
+      schedulePressureUI();
+    }
     return applyPressureGain(chosen, settings.pressureStrength);
   }
   return chosen;
@@ -3202,15 +4016,14 @@ function appendDrawEvent(d, event, pressureOverride = null, minDistance = 0.6) {
   if (pressureOverride !== null) {
     rawPressure = clamp(pressureOverride, 0.02, 1);
   } else if (event.pointerType === 'pen' && settings.pressure) {
-    const native = nativeForceForPen(true);
-    if (native !== null) {
-      rawPressure = native;
+    const chosenForce = choosePenForceForEvent(event, true);
+    if (chosenForce !== null) {
+      rawPressure = chosenForce;
     } else {
       rawPressure = applyPressureGain(
         chooseEventPressure(event, { enabled: true, last: d.lastP }),
         settings.pressureStrength
       );
-      if (nativePressureState.shell) markWebPressureSource();
     }
   } else {
     rawPressure = chooseEventPressure(event, { enabled: settings.pressure, last: d.lastP });
@@ -3525,7 +4338,7 @@ function onCanvasPointerDown(event) {
   }
 
   if (imageSelectMode && mode === 'idle' && !(event.pointerType === 'mouse' && event.button !== 0)) {
-    if (imageDrag) {
+    if (imageDrag || marquee || cropState) {
       event.preventDefault();
       return;
     }
@@ -3542,7 +4355,9 @@ function onCanvasPointerDown(event) {
     }
     if (event.pointerType !== 'touch') {
       event.preventDefault();
-      setImageSelectMode(false);
+      ensureDisplay();
+      capturePointer(event);
+      startMarquee(event, point);
       return;
     }
     // Blank one-finger touch while selecting falls through to pan/zoom; never draw.
@@ -3618,6 +4433,11 @@ function onCanvasPointerDown(event) {
 
 function onCanvasPointerMove(event) {
   if (!note) return;
+  if (marquee && event.pointerId === marquee.pointerId) {
+    updateMarquee(event);
+    event.preventDefault();
+    return;
+  }
   if (imageDrag && event.pointerId === imageDrag.pointerId) {
     updateImageDrag(event);
     event.preventDefault();
@@ -3639,20 +4459,21 @@ function onCanvasPointerMove(event) {
     }
     const coalesced = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
     const events = coalesced && coalesced.length ? coalesced : [event];
+    for (const item of events) {
+      const raw = penPressureOrNull(item);
+      if (raw !== null) recordForceSample('web', raw);
+    }
     const mainPressure = amplifiedPenPressure(event);
-    const nativeForce = event.pointerType === 'pen' ? nativeForceForPen(false) : null;
+    const chosenForce = event.pointerType === 'pen' ? choosePenForceForEvent(event, false) : null;
     let last = null;
     for (const item of events) {
       const own = amplifiedPenPressure(item);
-      const pressure = nativeForce !== null ? nativeForce : own !== null ? own : mainPressure;
+      const pressure = chosenForce !== null ? chosenForce : own !== null ? own : mainPressure;
       appendDrawEvent(draw, item, pressure, 0.6);
       last = item;
     }
     if (!last || last.clientX !== event.clientX || last.clientY !== event.clientY) {
-      appendDrawEvent(draw, event, nativeForce !== null ? nativeForce : mainPressure, 0.6);
-    }
-    if (event.pointerType === 'pen' && settings.pressure && nativeForce === null) {
-      markWebPressureSource();
+      appendDrawEvent(draw, event, chosenForce !== null ? chosenForce : mainPressure, 0.6);
     }
     requestFrame();
     event.preventDefault();
@@ -3675,8 +4496,16 @@ function onCanvasPointerMove(event) {
 }
 
 function onWindowPointerEnd(event, isCancel = false) {
+  if (cropDrag && event.pointerId === cropDrag.pointerId) {
+    endCropDrag(event, isCancel);
+    return;
+  }
   if (imageDrag && event.pointerId === imageDrag.pointerId) {
     endImageDrag(event, isCancel);
+    return;
+  }
+  if (marquee && event.pointerId === marquee.pointerId) {
+    endMarquee(event, isCancel);
     return;
   }
   if (fillDrag && fillDrag.pointerId === event.pointerId) {
@@ -4018,11 +4847,25 @@ function installDebugApi() {
     get nativePressure() {
       return { ...nativePressureState };
     },
+    get pressureDebug() {
+      return {
+        native: { ...nativePressureState },
+        touch: { ...touchPressureState },
+        stats: {
+          native: { ...forceStats.native },
+          touch: { ...forceStats.touch },
+          web: { ...forceStats.web }
+        }
+      };
+    },
     get imageSelection() {
       return {
         mode: imageSelectMode,
         selected: selectedImageRef ? { ...selectedImageRef } : null,
-        dragging: imageDrag ? { kind: imageDrag.kind, moved: imageDrag.moved } : null
+        dragging: imageDrag ? { kind: imageDrag.kind, moved: imageDrag.moved } : null,
+        groupCount: selectionGroup ? getSelectionGroupEntries().length : 0,
+        crop: cropState ? { ...cropState.rect } : null,
+        marquee: marquee ? { moved: marquee.moved } : null
       };
     },
     get history() {
@@ -4328,6 +5171,14 @@ function bindEvents() {
   dom.canvas.addEventListener('pointerdown', onCanvasPointerDown);
   dom.canvas.addEventListener('pointermove', onCanvasPointerMove);
   dom.imageSelectionFrame?.addEventListener('pointerdown', onImageSelectionPointerDown);
+  dom.selectionGroupFrame?.addEventListener('pointerdown', onSelectionGroupPointerDown);
+  dom.btnCropImage?.addEventListener('click', beginCropMode);
+  dom.btnCropApply?.addEventListener('click', applyCropMode);
+  dom.btnCropCancel?.addEventListener('click', cancelCropMode);
+  dom.btnDeselect?.addEventListener('click', () => {
+    clearSelectionState();
+    setImageSelectMode(false);
+  });
   dom.canvas.addEventListener('pointerleave', (event) => {
     if (event.pointerType !== 'touch') hideCursorRing();
   });
@@ -4348,11 +5199,19 @@ function bindEvents() {
     { passive: true }
   );
   window.addEventListener('pointermove', (event) => {
+    if (cropDrag && event.pointerId === cropDrag.pointerId) {
+      updateCropDrag(event);
+      event.preventDefault();
+      return;
+    }
     if (imageDrag && event.pointerId === imageDrag.pointerId) {
       updateImageDrag(event);
       event.preventDefault();
     }
   }, { passive: false });
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    window.addEventListener(type, onTouchForceEvent, { passive: true, capture: true });
+  }
   window.addEventListener('pointerup', (event) => onWindowPointerEnd(event, false));
   window.addEventListener('pointercancel', (event) => onWindowPointerEnd(event, true));
   window.addEventListener('keydown', onKeyDown);

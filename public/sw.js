@@ -1,5 +1,5 @@
 /* Offline shell for the browser build. The native app does not use this file. */
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const CACHE_NAME = `inkverse-shell-${VERSION}`;
 const APP_SHELL = [
   './',

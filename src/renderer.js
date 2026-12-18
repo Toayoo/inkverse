@@ -16,6 +16,11 @@ import { imageBounds } from './model.js';
 
 const strokeCache = new WeakMap();
 
+/** Drop cached geometry for a stroke after its points were edited in place. */
+export function invalidateStrokeRenderCache(stroke) {
+  if (stroke) strokeCache.delete(stroke);
+}
+
 function addCircle(path, x, y, r, anticlockwise = false) {
   path.moveTo(x + r, y);
   path.arc(x, y, r, 0, Math.PI * 2, anticlockwise);
