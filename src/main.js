@@ -26,6 +26,7 @@ import {
   duplicateNotebook,
   getActiveLayer,
   getLayer,
+  nextImageLayerName,
   nextLayerName,
   normalizeCamera,
   normalizeNotebook,
@@ -55,7 +56,7 @@ import { ColorWheel } from './color-wheel.js';
 import { buildFillPatchRGBA, floodFillRegion, FILL_ALPHA_THRESHOLD } from './fill.js';
 import { recognizeShape, shapePivot } from './shapes.js';
 import { hitTestStroke } from './erase.js';
-import { chooseEventPressure, penPressureOrNull } from './pressure.js';
+import { chooseEventPressure, penPressureOrNull, usableNativeForce } from './pressure.js';
 
 /* ------------------------------------------------------------------ */
 /* Elements                                                            */
@@ -74,6 +75,8 @@ const dom = {
   btnUndo: $('#btnUndo'),
   btnRedo: $('#btnRedo'),
   btnExport: $('#btnExport'),
+  btnInsertImage: $('#btnInsertImage'),
+  imagePicker: $('#imagePicker'),
   brushBar: $('#brushBar'),
   toolButtons: [],
   quickColorWell: $('#quickColorWell'),
@@ -137,6 +140,7 @@ const dom = {
   spacingField: $('#spacingField'),
   switchFingerDraw: $('#switchFingerDraw'),
   switchPressure: $('#switchPressure'),
+  pressureSourceHint: $('#pressureSourceHint'),
   switchShapeRecognition: $('#switchShapeRecognition'),
   shapeHold: $('#shapeHold'),
   shapeHoldValue: $('#shapeHoldValue'),
@@ -242,6 +246,41 @@ let brushEditId = null;
 let brushEditDraft = null;
 let exportBusyLabel = '';
 
+/**
+ * Native iOS pressure bridge. The Swift shell forwards normalized
+ * UITouch.force values through `window.__inkverseNativeForce`; the browser
+ * preview simply never calls it and keeps using PointerEvent pressure.
+ */
+const nativePressureState = {
+  shell: typeof window !== 'undefined' && window.__inkverseNativeShell === true,
+  gotNative: false,
+  force: 0.5,
+  phase: 'idle',
+  lastAt: -Infinity,
+  raw: 0,
+  max: 0,
+  lastSource: 'web'
+};
+
+if (typeof window !== 'undefined') {
+  window.__inkverseNativeForce = function handleNativeForce(force, phase, raw, maxForce) {
+    const now = performance.now();
+    nativePressureState.shell = true;
+    nativePressureState.gotNative = true;
+    const value = Number(force);
+    const nextPhase = typeof phase === 'string' && phase ? phase : 'moved';
+    nativePressureState.lastAt = now;
+    nativePressureState.phase = nextPhase;
+    nativePressureState.raw = Number.isFinite(Number(raw)) ? Number(raw) : 0;
+    nativePressureState.max = Number.isFinite(Number(maxForce)) ? Number(maxForce) : 0;
+    if (Number.isFinite(value)) {
+      nativePressureState.force = clamp(value, 0.02, 1);
+    }
+    if (nextPhase !== 'ended') nativePressureState.lastSource = 'native';
+    updatePressureSourceUI();
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
@@ -303,26 +342,26 @@ function layerHasInlineEraser(layer) {
 }
 
 /**
- * Raster fill patches decode asynchronously after loading a notebook. Kick
- * off decoding and repaint once they are ready.
+ * Raster fill patches and inserted images decode asynchronously after loading
+ * a notebook. Kick off decoding and repaint once they are ready.
  */
 function requestFillPreload(target = note) {
   if (!target || !target.layers) return;
-  let hasFills = false;
+  let hasAssets = false;
   for (const layer of target.layers) {
-    if (layer.fills && layer.fills.length) {
-      hasFills = true;
+    if ((layer.fills && layer.fills.length) || (layer.images && layer.images.length)) {
+      hasAssets = true;
       break;
     }
   }
-  if (!hasFills) return;
+  if (!hasAssets) return;
   preloadFillImages(target)
     .then(() => {
       if (note !== target || mode !== 'idle') return;
       displayDirty = true;
       requestFrame();
     })
-    .catch((error) => console.warn('填充图像加载失败', error));
+    .catch((error) => console.warn('图层图像加载失败', error));
 }
 
 function blurActiveElement() {
@@ -1309,7 +1348,7 @@ function updateLayerUI() {
     name.type = 'button';
     name.className = 'layer-name';
     name.textContent = current.name;
-    name.title = `${current.name} · ${current.strokes.length} 笔${current.fills && current.fills.length ? ` · ${current.fills.length} 处填充` : ''}`;
+    name.title = `${current.name} · ${current.strokes.length} 笔${current.fills && current.fills.length ? ` · ${current.fills.length} 处填充` : ''}${current.images && current.images.length ? ` · ${current.images.length} 张图片` : ''}`;
     name.addEventListener('click', (event) => {
       event.stopPropagation();
       selectLayer(current.id);
@@ -1334,6 +1373,7 @@ function afterLayerMutation() {
   updateLayerUI();
   markDisplayDirty();
   scheduleSave();
+  requestFillPreload();
 }
 
 function toggleLayerVisibility(id) {
@@ -1393,7 +1433,8 @@ function duplicateLayer() {
       id: makeId('stroke'),
       points: stroke.points.slice()
     })),
-    fills: (source.fills || []).map((fill) => ({ ...fill, id: makeId('fill') }))
+    fills: (source.fills || []).map((fill) => ({ ...fill, id: makeId('fill') })),
+    images: (source.images || []).map((image) => ({ ...image, id: makeId('image') }))
   };
   note.layers.splice(index, 0, copy);
   note.activeLayerId = copy.id;
@@ -1411,6 +1452,140 @@ function duplicateLayer() {
   });
   afterLayerMutation();
   requestFillPreload();
+}
+
+const IMAGE_MAX_EDGE = 1600;
+const IMAGE_MAX_DATA_CHARS = 20_000_000;
+
+function decodeImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('图片解码失败'));
+    };
+    img.src = url;
+  });
+}
+
+/**
+ * Read a picked photo/file, orient it through the browser's image decoder,
+ * cap its resolution, and re-encode to a compact data URL. Re-encoding also
+ * normalizes HEIC/HEIF from the iPad photo library into a format every layer
+ * renderer and backup understands.
+ */
+async function prepareInsertedImage(file) {
+  const img = await decodeImageFile(file);
+  const naturalW = img.naturalWidth || img.width;
+  const naturalH = img.naturalHeight || img.height;
+  if (!naturalW || !naturalH) throw new Error('图片尺寸无效');
+  const fit = Math.min(1, IMAGE_MAX_EDGE / naturalW, IMAGE_MAX_EDGE / naturalH);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(naturalW * fit));
+  canvas.height = Math.max(1, Math.round(naturalH * fit));
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const type = String(file.type || '').toLowerCase();
+  const keepAlpha = type === 'image/png' || type === 'image/webp' || type === 'image/gif' || type === 'image/svg+xml';
+  if (!keepAlpha) {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  let data = keepAlpha ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.9);
+  if (data.length > IMAGE_MAX_DATA_CHARS) {
+    // Very large/PNG-heavy input: flatten to a white-backed JPEG as a fallback.
+    ctx.globalCompositeOperation = 'destination-over';
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = 'source-over';
+    data = canvas.toDataURL('image/jpeg', 0.82);
+  }
+  if (!data.startsWith('data:image/') || data.length > IMAGE_MAX_DATA_CHARS) {
+    throw new Error('图片过大');
+  }
+  return { canvas, naturalW, naturalH, data };
+}
+
+function insertImageLayer(prepared) {
+  if (!note || mode !== 'idle') return;
+  const active = getActiveLayer(note);
+  const index = active ? note.layers.indexOf(active) + 1 : note.layers.length;
+  const previousActive = note.activeLayerId;
+  const layer = createLayer(nextImageLayerName(note));
+  const cssW = renderer.cssW || stageRect.width || window.innerWidth || 900;
+  const cssH = renderer.cssH || stageRect.height || window.innerHeight || 700;
+  const maxW = Math.max(120, cssW * 0.68);
+  const maxH = Math.max(120, cssH * 0.62);
+  let scale = Math.min(1, maxW / prepared.naturalW, maxH / prepared.naturalH);
+  const longest = Math.max(prepared.naturalW, prepared.naturalH);
+  if (longest * scale < 160) {
+    scale = Math.min(160 / longest, maxW / prepared.naturalW, maxH / prepared.naturalH);
+  }
+  // Screen target -> world size at the current zoom, centred on what the user
+  // is looking at right now.
+  const width = (prepared.naturalW * scale) / camera.zoom;
+  const height = (prepared.naturalH * scale) / camera.zoom;
+  const image = {
+    id: makeId('image'),
+    x: camera.x - width / 2,
+    y: camera.y - height / 2,
+    width,
+    height,
+    data: prepared.data
+  };
+  layer.images.push(image);
+  registerFillImage(image, prepared.canvas);
+  note.layers.splice(index, 0, layer);
+  note.activeLayerId = layer.id;
+  note.updatedAt = Date.now();
+  pushHistory({
+    label: '插入图片',
+    undo: () => {
+      const currentIndex = note.layers.indexOf(layer);
+      if (currentIndex >= 0) note.layers.splice(currentIndex, 1);
+      note.activeLayerId = validLayerId(note, previousActive);
+    },
+    redo: () => {
+      note.layers.splice(Math.min(index, note.layers.length), 0, layer);
+      note.activeLayerId = layer.id;
+    }
+  });
+  afterLayerMutation();
+  toast(`已插入图片，放入新图层「${layer.name}」· 可以直接在上方书写`, 3200);
+}
+
+async function insertImageFromFile(file) {
+  if (!file || !note || mode !== 'idle') return;
+  const type = String(file.type || '').toLowerCase();
+  const looksLikeImage = type.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|bmp|tiff?|avif)$/i.test(file.name || '');
+  if (!looksLikeImage) {
+    toast('请选择图片文件（JPG、PNG、HEIC 等）');
+    return;
+  }
+  if (file.size > 80_000_000) {
+    toast('图片文件太大（上限约 80 MB），请先缩小一点');
+    return;
+  }
+  if (dom.btnInsertImage) dom.btnInsertImage.disabled = true;
+  try {
+    const prepared = await prepareInsertedImage(file);
+    if (!note || mode !== 'idle') return;
+    insertImageLayer(prepared);
+  } catch (error) {
+    console.warn('插入图片失败', error);
+    toast('无法读取这张图片，请换一张 JPG / PNG 图片再试', 3600);
+  } finally {
+    if (dom.btnInsertImage) dom.btnInsertImage.disabled = false;
+    if (dom.imagePicker) dom.imagePicker.value = '';
+  }
 }
 
 function moveLayer(direction) {
@@ -1582,6 +1757,7 @@ function updateSettingsUI() {
   dom.shapeHold.disabled = !settings.shapeRecognition;
   dom.shapeHoldField.classList.toggle('disabled-field', !settings.shapeRecognition);
   updateBrushPressureTip();
+  updatePressureSourceUI();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2465,7 +2641,48 @@ function onQuickColorWellClick() {
 /* Pointer input                                                       */
 /* ------------------------------------------------------------------ */
 
-function pressureForEvent(event) {
+function updatePressureSourceUI() {
+  if (!dom.pressureSourceHint) return;
+  let text;
+  if (!settings.pressure) {
+    text = '压感已关闭：新笔迹使用固定粗细';
+  } else if (nativePressureState.lastSource === 'native') {
+    text = '压感来源：iPad 原生 Pencil 力度（已生效）';
+  } else if (nativePressureState.shell) {
+    text = '压感来源：原生外壳已连接，等待 Pencil 力度（当前回退到 Web 事件）';
+  } else {
+    text = '压感来源：Web 指针事件（浏览器预览或非原生环境）';
+  }
+  dom.pressureSourceHint.textContent = text;
+  dom.pressureSourceHint.dataset.source = nativePressureState.lastSource;
+}
+
+function nativeForceForPen(allowEnded = false) {
+  if (!settings.pressure) return null;
+  const force = usableNativeForce(nativePressureState, performance.now(), {
+    allowEnded,
+    maxAge: 240
+  });
+  if (force === null) return null;
+  if (nativePressureState.lastSource !== 'native') {
+    nativePressureState.lastSource = 'native';
+    updatePressureSourceUI();
+  }
+  return force;
+}
+
+function markWebPressureSource() {
+  if (nativePressureState.lastSource === 'web') return;
+  nativePressureState.lastSource = 'web';
+  updatePressureSourceUI();
+}
+
+function pressureForEvent(event, options = {}) {
+  if (event && event.pointerType === 'pen' && settings.pressure) {
+    const native = nativeForceForPen(options.allowEnded === true);
+    if (native !== null) return native;
+    if (nativePressureState.shell) markWebPressureSource();
+  }
   return chooseEventPressure(event, { enabled: settings.pressure, last: 0.3 });
 }
 
@@ -2519,7 +2736,7 @@ function scheduleShapeCheck(d) {
 }
 
 /**
- * A real stroke move resets the hold timer. Tiny pencil jitter (<1.4 CSS px
+ * A real stroke move resets the hold timer. Tiny pencil jitter (<2.6 CSS px
  * from the last anchor) is ignored so resting the Pencil still snaps.
  */
 function markShapeMovement(d, point) {
@@ -2528,7 +2745,7 @@ function markShapeMovement(d, point) {
   if (!d.holdAnchor) {
     d.holdAnchor = { x: point.x, y: point.y };
     d.lastMovementAt = now;
-  } else if (Math.hypot(point.x - d.holdAnchor.x, point.y - d.holdAnchor.y) >= 1.4) {
+  } else if (Math.hypot(point.x - d.holdAnchor.x, point.y - d.holdAnchor.y) >= 2.6) {
     d.holdAnchor = { x: point.x, y: point.y };
     d.lastMovementAt = now;
   }
@@ -2626,7 +2843,7 @@ function startDrawFromEvent(event) {
   const toolSettings = activeToolSettings();
   const point = localPointFromEvent(event);
   const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
-  const pressure = pressureForEvent(event);
+  const pressure = pressureForEvent(event, { allowEnded: false });
   const brush = brushSnapshot(tool, spec);
   const stroke = {
     id: makeId('stroke'),
@@ -2678,9 +2895,20 @@ function appendDrawEvent(d, event, pressureOverride = null, minDistance = 0.6) {
   const distance = Math.hypot(point.x - d.lastClientX, point.y - d.lastClientY);
   if (distance < minDistance) return;
   const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
-  const rawPressure = pressureOverride === null
-    ? chooseEventPressure(event, { enabled: settings.pressure, last: d.lastP })
-    : clamp(pressureOverride, 0.02, 1);
+  let rawPressure;
+  if (pressureOverride !== null) {
+    rawPressure = clamp(pressureOverride, 0.02, 1);
+  } else if (event.pointerType === 'pen' && settings.pressure) {
+    const native = nativeForceForPen(true);
+    if (native !== null) {
+      rawPressure = native;
+    } else {
+      rawPressure = chooseEventPressure(event, { enabled: true, last: d.lastP });
+      if (nativePressureState.shell) markWebPressureSource();
+    }
+  } else {
+    rawPressure = chooseEventPressure(event, { enabled: settings.pressure, last: d.lastP });
+  }
   const pressure = d.lastP + (rawPressure - d.lastP) * 0.65;
   d.stroke.points.push(world.x, world.y, pressure);
   d.lastX = world.x;
@@ -3077,15 +3305,19 @@ function onCanvasPointerMove(event) {
     const coalesced = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
     const events = coalesced && coalesced.length ? coalesced : [event];
     const mainPressure = penPressureOrNull(event);
+    const nativeForce = event.pointerType === 'pen' ? nativeForceForPen(false) : null;
     let last = null;
     for (const item of events) {
       const own = penPressureOrNull(item);
-      const pressure = own !== null ? own : mainPressure;
+      const pressure = nativeForce !== null ? nativeForce : own !== null ? own : mainPressure;
       appendDrawEvent(draw, item, pressure, 0.6);
       last = item;
     }
     if (!last || last.clientX !== event.clientX || last.clientY !== event.clientY) {
-      appendDrawEvent(draw, event, mainPressure, 0.6);
+      appendDrawEvent(draw, event, nativeForce !== null ? nativeForce : mainPressure, 0.6);
+    }
+    if (event.pointerType === 'pen' && settings.pressure && nativeForce === null) {
+      markWebPressureSource();
     }
     requestFrame();
     event.preventDefault();
@@ -3444,6 +3676,9 @@ function installDebugApi() {
     get draw() {
       return draw;
     },
+    get nativePressure() {
+      return { ...nativePressureState };
+    },
     get history() {
       return history;
     },
@@ -3480,6 +3715,17 @@ function bindEvents() {
   dom.btnUndo.addEventListener('click', undoAction);
   dom.btnRedo.addEventListener('click', redoAction);
   dom.btnExport.addEventListener('click', openExportOverlay);
+  dom.btnInsertImage?.addEventListener('click', () => {
+    if (!note || mode !== 'idle') return;
+    if (dom.imagePicker) {
+      dom.imagePicker.value = '';
+      dom.imagePicker.click();
+    }
+  });
+  dom.imagePicker?.addEventListener('change', () => {
+    const file = dom.imagePicker.files && dom.imagePicker.files[0];
+    if (file) insertImageFromFile(file);
+  });
 
   for (const button of $$('[data-open-tab]')) {
     button.addEventListener('click', () => {

@@ -11,6 +11,7 @@ import {
   normalizeBackground,
   normalizeCamera,
   normalizeFill,
+  normalizeImage,
   normalizeLayer,
   normalizeNotebook,
   normalizeStroke,
@@ -93,7 +94,7 @@ test('notebook normalization keeps the active layer valid and upper-cases colour
   assert.equal(notebook.activeLayerId, 'b');
   assert.equal(notebook.background.color, '#FFFFFF');
   assert.equal(notebook.background.ink, '#123ABC');
-  assert.equal(notebook.schemaVersion, 2);
+  assert.equal(notebook.schemaVersion, 3);
   assert.deepEqual(notebook.camera, { x: 3, y: 4, zoom: 2 });
   assert.equal(notebook.preview, 'data:image/jpeg;base64,abc');
   const imported = normalizeNotebook({ id: 'note-1', layers: [] }, { newId: true });
@@ -166,4 +167,22 @@ test('fill patches normalize and join content bounds and duplication', () => {
   assert.equal(copy.layers[0].fills.length, 1);
   assert.notEqual(copy.layers[0].fills[0].id, fill.id);
   assert.equal(copy.layers[0].fills[0].data, fill.data);
+});
+
+test('inserted images normalize, expand content bounds, and duplicate safely', () => {
+  const image = normalizeImage({ id: 'img-1', x: -20, y: 40, width: 320, height: 180, data: 'data:image/png;base64,AAAA' });
+  assert.ok(image);
+  assert.equal(image.id, 'img-1');
+  assert.equal(normalizeImage({ x: 0, y: 0, width: 10, height: 10, data: 'not-an-image' }), null);
+  assert.equal(normalizeImage({ x: 0, y: 0, width: 0, height: 10, data: 'data:image/png;base64,AAAA' }), null);
+  const note = createNotebook('带图片');
+  note.layers[0].images.push(image);
+  const bounds = contentBounds(note);
+  assert.deepEqual(bounds, [-20, 40, 300, 220]);
+  const layer = normalizeLayer({ images: [image, { bad: true }] }, 0);
+  assert.equal(layer.images.length, 1);
+  const copy = duplicateNotebook(note);
+  assert.equal(copy.layers[0].images.length, 1);
+  assert.notEqual(copy.layers[0].images[0].id, image.id);
+  assert.equal(copy.layers[0].images[0].data, image.data);
 });

@@ -252,7 +252,7 @@ function loadFillImage(fill) {
   return entry.promise;
 }
 
-/** Decode every fill patch in a notebook; resolves when all are ready. */
+/** Decode every fill patch and inserted image in a notebook. */
 export function preloadFillImages(notebook) {
   const tasks = [];
   if (!notebook || !Array.isArray(notebook.layers)) return Promise.resolve([]);
@@ -262,6 +262,12 @@ export function preloadFillImages(notebook) {
       const entry = fillImageCache.get(fill);
       if (entry && entry.ready) continue;
       tasks.push(loadFillImage(fill));
+    }
+    for (const image of layer.images || []) {
+      if (!image || !image.data) continue;
+      const entry = fillImageCache.get(image);
+      if (entry && entry.ready) continue;
+      tasks.push(loadFillImage(image));
     }
   }
   return Promise.all(tasks);
@@ -421,6 +427,22 @@ function drawLayerStrokes(ctx, layer, liveStroke, camera, view, options = {}) {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(image, fill.x, fill.y, fill.width, fill.height);
+      ctx.restore();
+    }
+    // Inserted images sit above fills but below ink on the same layer, so the
+    // user can write or draw annotations directly over a photo or diagram.
+    for (const image of layer.images || []) {
+      const bounds = [image.x, image.y, image.x + image.width, image.y + image.height];
+      if (!boundsIntersect(bounds, rect)) continue;
+      if (clipRects && !intersectsAny(bounds, clipRects)) continue;
+      const decoded = getFillImage(image);
+      if (!decoded) continue;
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(decoded, image.x, image.y, image.width, image.height);
       ctx.restore();
     }
   }

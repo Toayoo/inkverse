@@ -40,6 +40,9 @@
         <button id="btnRedo" class="icon-btn" type="button" aria-label="重做" title="重做 (⇧⌘Z)">
           <svg class="icon"><use href="#i-redo"></use></svg>
         </button>
+        <button id="btnInsertImage" class="icon-btn" type="button" aria-label="插入图片" title="插入图片（从相册或文件选择）">
+          <svg class="icon"><use href="#i-image"></use></svg>
+        </button>
         <span class="top-divider" aria-hidden="true"></span>
         <button class="icon-btn labeled" type="button" data-open-tab="brush" aria-label="笔刷设置" title="笔刷设置">
           <svg class="icon"><use href="#i-brush"></use></svg><span class="btn-label">笔刷</span>
@@ -224,6 +227,7 @@
                 <div>
                   <strong>Apple Pencil 压感</strong>
                   <small>关闭后，新画的笔迹使用固定粗细；已经画好的笔迹不会改变。</small>
+                  <small id="pressureSourceHint" class="pressure-source">压感来源：Web 指针事件（浏览器预览或非原生环境）</small>
                 </div>
                 <button id="switchPressure" class="switch" type="button" role="switch" aria-checked="true" aria-label="压感"><span></span></button>
               </div>
@@ -288,7 +292,7 @@
               <p>笔记只保存在这个浏览器里，不会上传到任何服务器。清理 Safari 网站数据会删除笔记，请定期用「设置 → 导出与备份」保存文件。</p>
             </div>
             <button id="btnClearAll" class="btn danger wide" type="button">清除全部数据</button>
-            <p class="version">墨界 Inkverse v2.0.0 · MIT 开源</p>
+            <p class="version">墨界 Inkverse v2.1.0 · MIT 开源</p>
           </section>
         </div>
       </aside>
@@ -462,6 +466,7 @@
   </div>
 
   <input id="importFile" type="file" accept=".json,application/json" hidden>
+  <input id="imagePicker" type="file" accept="image/*" hidden>
 
   <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true" focusable="false">
     <defs>

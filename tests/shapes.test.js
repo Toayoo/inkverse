@@ -154,3 +154,80 @@ test('shapePivot centres closed forms and anchors open forms at the start', () =
   assert.ok(Math.abs(pivot.x - 100) < 10);
   assert.ok(Math.abs(pivot.y - 50) < 10);
 });
+
+function roundedRectPoints({ cx = 0, cy = 0, w = 260, h = 170, radius = 26, rotation = 0, count = 96, jitter = 2.2, seed = 21 }) {
+  const random = rng(25);
+  const r = Math.min(radius, w / 2 - 1, h / 2 - 1);
+  const pts = [];
+  const straightA = w - 2 * r;
+  const straightB = h - 2 * r;
+  const lengths = [straightA, Math.PI * r / 2, straightB, Math.PI * r / 2, straightA, Math.PI * r / 2, straightB, Math.PI * r / 2];
+  const total = lengths.reduce((a, b) => a + b, 0);
+  const corner = (cx0, cy0, a0) => {
+    const out = [];
+    for (let i = 0; i < 8; i++) {
+      const a = a0 + (Math.PI / 2) * i / 7;
+      out.push([cx0 + Math.cos(a) * r, cy0 + Math.sin(a) * r]);
+    }
+    return out;
+  };
+  // Build contour clockwise starting at top-left arc end.
+  const contour = [];
+  const push = (x, y) => contour.push([x, y]);
+  push(-w / 2 + r, -h / 2);
+  push(w / 2 - r, -h / 2);
+  contour.push(...corner(w / 2 - r, -h / 2 + r, -Math.PI / 2));
+  push(w / 2, h / 2 - r);
+  contour.push(...corner(w / 2 - r, h / 2 - r, 0));
+  push(-w / 2 + r, h / 2);
+  contour.push(...corner(-w / 2 + r, h / 2 - r, Math.PI / 2));
+  push(-w / 2, -h / 2 + r);
+  contour.push(...corner(-w / 2 + r, -h / 2 + r, Math.PI));
+  contour.push(contour[0]);
+  const cos = Math.cos(rotation);
+  const sin = Math.sin(rotation);
+  for (let i = 0; i < count; i++) {
+    const t = i / (count - 1);
+    const f = t * (contour.length - 1);
+    const idx = Math.min(contour.length - 2, Math.floor(f));
+    const local = f - idx;
+    const a = contour[idx];
+    const b = contour[idx + 1];
+    let x = a[0] + (b[0] - a[0]) * local;
+    let y = a[1] + (b[1] - a[1]) * local;
+    x += (random() - 0.5) * 2 * jitter;
+    y += (random() - 0.5) * 2 * jitter;
+    pts.push({ x: cx + x * cos - y * sin, y: cy + x * sin + y * cos });
+  }
+  return pts;
+}
+
+test('wobbly rounded rectangles stay rectangles instead of becoming ellipses', () => {
+  for (const [w, h, radius, seed] of [[280, 170, 20, 1], [210, 190, 34, 2], [330, 150, 26, 3]]) {
+    const pts = roundedRectPoints({ w, h, radius, rotation: 12 * Math.PI / 180, jitter: 2.6, seed });
+    const shape = recognizeShape(toFlat(pts), { zoom: 1 });
+    assert.ok(shape, `rounded rectangle ${w}x${h} should be recognized`);
+    assert.equal(shape.kind, 'rectangle', `rounded rectangle ${w}x${h} was ${shape.kind}`);
+    assert.equal(shape.points.length, 5);
+  }
+});
+
+test('noisy rectangles with a small closing gap are not mistaken for ellipses', () => {
+  const raw = [[0, 0], [250, 0], [250, 170], [0, 170], [0, 0]];
+  const noisy = noisyPolyline(raw, 31, 12).map((p, i) => ({ x: p.x + Math.sin(i * 1.7) * 3.2, y: p.y + Math.cos(i * 1.9) * 3.2 }));
+  const withGap = noisy.slice(0, -4);
+  const shape = recognizeShape(toFlat(withGap), { zoom: 1 });
+  assert.ok(shape, 'noisy rectangle with an open final edge should be recognized');
+  assert.equal(shape.kind, 'rectangle');
+  assert.equal(shape.closed, true);
+});
+
+test('a wavy rest does not get forced into a jagged polyline', () => {
+  const pts = [];
+  for (let i = 0; i <= 120; i++) {
+    const t = i / 120;
+    pts.push({ x: -180 + 360 * t, y: Math.sin(t * Math.PI * 5) * 42 });
+  }
+  const shape = recognizeShape(toFlat(pts), { zoom: 1 });
+  assert.ok(!shape || shape.kind !== 'polyline');
+});

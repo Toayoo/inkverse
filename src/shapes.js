@@ -406,117 +406,255 @@ function fitEllipse(points, zoom, unit) {
 /* Main recognizer                                                     */
 /* ------------------------------------------------------------------ */
 
-function openPolyline(points, unit, zoom, diagPx) {
-  if (points.length < 3) return null;
-  const eps = Math.max(2.2 * unit, 0.02 * (diagPx / zoom));
-  let vertices = rdp(points, eps);
-  if (vertices.length < 3 || vertices.length > 8) return null;
-  // Drop nearly collinear intermediate vertices.
-  let changed = true;
-  let guard = 0;
-  while (changed && vertices.length > 2 && guard < 12) {
-    changed = false;
-    guard += 1;
-    for (let i = 1; i < vertices.length - 1; i++) {
-      const inVec = subtract(vertices[i], vertices[i - 1]);
-      const outVec = subtract(vertices[i + 1], vertices[i]);
-      if (angleBetween(inVec, outVec) < 13 * DEG) {
-        vertices.splice(i, 1);
-        changed = true;
-        break;
-      }
-    }
-  }
-  if (vertices.length < 3) return null;
-  const minSide = Math.max(7 * unit, 0.035 * (diagPx / zoom));
-  for (let i = 1; i < vertices.length; i++) {
-    if (dist(vertices[i - 1], vertices[i]) < minSide) return null;
-  }
-  // At least one meaningful direction change.
-  let sharpest = 0;
-  for (let i = 1; i < vertices.length - 1; i++) {
-    const turn = angleBetween(subtract(vertices[i], vertices[i - 1]), subtract(vertices[i + 1], vertices[i]));
-    if (turn > sharpest) sharpest = turn;
-  }
-  if (sharpest < 22 * DEG) return null;
-  return { kind: 'polyline', points: vertices.map((p) => ({ x: p.x, y: p.y })), closed: false, crisp: true };
+function cross(o, a, b) {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 }
 
-function closedPolygon(vertices, unit) {
-  const count = vertices.length;
-  if (count !== 3 && count !== 4) return null;
-  const lengths = [];
-  for (let i = 0; i < count; i++) lengths.push(dist(vertices[i], vertices[(i + 1) % count]));
-  const minSide = Math.max(8 * unit, 0);
-  if (lengths.some((len) => len < minSide)) return null;
-  const turns = [];
-  for (let i = 0; i < count; i++) {
-    const prev = vertices[(i - 1 + count) % count];
-    const cur = vertices[i];
-    const next = vertices[(i + 1) % count];
-    turns.push(angleBetween(subtract(cur, prev), subtract(next, cur)));
+function convexHull(points) {
+  const sorted = points.slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
+  if (sorted.length <= 2) return sorted;
+  const lower = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
   }
-  if (turns.some((turn) => turn < 16 * DEG || turn > 162 * DEG)) return null;
-
-  if (count === 3) {
-    return {
-      kind: 'triangle',
-      points: vertices.concat([vertices[0]]).map((p) => ({ x: p.x, y: p.y })),
-      closed: true,
-      crisp: true
-    };
+  const upper = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
   }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
 
-  const rightAngle = Math.PI / 2;
-  const nearRight = turns.every((turn) => Math.abs(turn - rightAngle) <= 17 * DEG);
-  if (nearRight) {
-    // Average edge orientation modulo 90 degrees, then fit an oriented box.
-    let sin4 = 0;
-    let cos4 = 0;
-    for (let i = 0; i < count; i++) {
-      const edge = subtract(vertices[(i + 1) % count], vertices[i]);
-      const theta = Math.atan2(edge.y, edge.x);
-      sin4 += Math.sin(4 * theta);
-      cos4 += Math.cos(4 * theta);
-    }
-    const base = Math.atan2(sin4, cos4) / 4;
-    const ex = { x: Math.cos(base), y: Math.sin(base) };
-    const ey = { x: -Math.sin(base), y: Math.cos(base) };
+function polygonArea(points) {
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(sum) / 2;
+}
+
+/**
+ * Minimum-area enclosing rectangle of the convex hull. Returned corners are
+ * in contour order; `fill` is hull area / rectangle area. A rectangle fills
+ * nearly all of its enclosing rectangle, while an ellipse fills only π/4
+ * (~0.785). That simple invariant is what keeps ellipses from stealing
+ * hand-drawn rectangles with wobbly, rounded corners.
+ */
+function minAreaRectangle(points) {
+  const hull = convexHull(points);
+  if (hull.length < 3) return null;
+  let best = null;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i];
+    const b = hull[(i + 1) % hull.length];
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    const ux = Math.cos(angle);
+    const uy = Math.sin(angle);
+    const vx = -uy;
+    const vy = ux;
     let minU = Infinity;
     let maxU = -Infinity;
     let minV = Infinity;
     let maxV = -Infinity;
-    // Use the original corners to derive extents; their noise averages out.
-    for (const p of vertices) {
-      const u = p.x * ex.x + p.y * ex.y;
-      const v = p.x * ey.x + p.y * ey.y;
+    for (const p of hull) {
+      const u = p.x * ux + p.y * uy;
+      const v = p.x * vx + p.y * vy;
       if (u < minU) minU = u;
       if (u > maxU) maxU = u;
       if (v < minV) minV = v;
       if (v > maxV) maxV = v;
     }
-    const uMid = (minU + maxU) / 2;
-    const vMid = (minV + maxV) / 2;
-    const center = add(scaleVec(ex, uMid), scaleVec(ey, vMid));
-    const corner = (u, v) => add(center, add(scaleVec(ex, u - uMid), scaleVec(ey, v - vMid)));
-    const corners = [corner(minU, minV), corner(maxU, minV), corner(maxU, maxV), corner(minU, maxV)];
     const width = maxU - minU;
     const height = maxV - minV;
-    if (Math.min(width, height) < 6 * unit) return null;
-    return {
-      kind: 'rectangle',
-      rectangle: true,
-      points: corners.concat([corners[0]]),
-      closed: true,
-      crisp: true
-    };
+    const area = width * height;
+    if (area <= 0) continue;
+    if (!best || area < best.area) {
+      const corner = (u, v) => ({ x: u * ux + v * vx, y: u * uy + v * vy });
+      best = {
+        area,
+        width,
+        height,
+        corners: [corner(minU, minV), corner(maxU, minV), corner(maxU, maxV), corner(minU, maxV)]
+      };
+    }
   }
+  if (!best) return null;
+  const hullArea = polygonArea(hull);
+  best.hullArea = hullArea;
+  best.fill = best.area > 0 ? hullArea / best.area : 0;
+  return best;
+}
+
+function distanceToPolygonEdges(p, vertices) {
+  let min = Infinity;
+  for (let i = 0; i < vertices.length; i++) {
+    const d = pointSegmentDistance(p, vertices[i], vertices[(i + 1) % vertices.length]);
+    if (d < min) min = d;
+  }
+  return min;
+}
+
+function polygonResidual(points, vertices, zoom) {
+  const samples = resampleClosed(points, 96);
+  let sum = 0;
+  let max = 0;
+  for (const p of samples) {
+    const d = distanceToPolygonEdges(p, vertices);
+    sum += d;
+    if (d > max) max = d;
+  }
+  return { meanPx: (sum / samples.length) * zoom, maxPx: max * zoom };
+}
+
+function rectangleHypothesis(points, zoom, unit) {
+  const samples = resampleClosed(points, 96);
+  const rect = minAreaRectangle(samples);
+  if (!rect) return null;
+  if (Math.min(rect.width, rect.height) * zoom < 12 || Math.max(rect.width, rect.height) * zoom < 28) return null;
+  // Ellipses top out at π/4 ≈ 0.785; loose hand-drawn rectangles stay above
+  // ~0.90 even with rounded corners. The gap between these is comfortable.
+  if (rect.fill < 0.86) return null;
+  const stats = polygonResidual(points, rect.corners, zoom);
+  const diagPx = Math.hypot(rect.width, rect.height) * zoom;
+  if (stats.meanPx > Math.max(10, 0.05 * diagPx)) return null;
+  if (stats.maxPx > Math.max(28, 0.14 * diagPx)) return null;
   return {
-    kind: 'quad',
-    points: vertices.concat([vertices[0]]).map((p) => ({ x: p.x, y: p.y })),
+    kind: 'rectangle',
+    rectangle: true,
+    points: rect.corners.concat([rect.corners[0]]),
     closed: true,
     crisp: true
   };
+}
+
+function openPolyline(points, unit, zoom, diagPx) {
+  if (points.length < 3) return null;
+  const diagWorld = diagPx / zoom;
+  for (const factor of [0.03, 0.042]) {
+    const eps = Math.max(2.8 * unit, factor * diagWorld);
+    let vertices = rdp(points, eps);
+    let changed = true;
+    let guard = 0;
+    while (changed && vertices.length > 2 && guard < 16) {
+      changed = false;
+      guard += 1;
+      for (let i = 1; i < vertices.length - 1; i++) {
+        const inVec = subtract(vertices[i], vertices[i - 1]);
+        const outVec = subtract(vertices[i + 1], vertices[i]);
+        if (angleBetween(inVec, outVec) < 13 * DEG) {
+          vertices.splice(i, 1);
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (vertices.length < 3 || vertices.length > 9) continue;
+    const minSide = Math.max(7 * unit, 0.026 * diagWorld);
+    let valid = true;
+    for (let i = 1; i < vertices.length; i++) {
+      if (dist(vertices[i - 1], vertices[i]) < minSide) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    // A real polyline/arrow has at least one long straight run. This keeps a
+    // wavy or scribbled freehand line (many short chords) from snapping to a
+    // jagged polyline when the user simply rests the Pencil.
+    const segLengths = [];
+    let totalSeg = 0;
+    for (let i = 1; i < vertices.length; i++) {
+      const seg = dist(vertices[i - 1], vertices[i]);
+      segLengths.push(seg);
+      totalSeg += seg;
+    }
+    const longestSeg = Math.max(...segLengths);
+    if (totalSeg <= 0 || longestSeg < totalSeg * 0.4 || longestSeg * zoom < 32) continue;
+    let sharpest = 0;
+    for (let i = 1; i < vertices.length - 1; i++) {
+      const turn = angleBetween(subtract(vertices[i], vertices[i - 1]), subtract(vertices[i + 1], vertices[i]));
+      if (turn > sharpest) sharpest = turn;
+    }
+    if (sharpest < 20 * DEG) continue;
+    // Closed polygon-fitting already handles closed forms; keep this for open paths.
+    const samples = resampleOpen(points, 64);
+    let sum = 0;
+    let worst = 0;
+    for (const p of samples) {
+      let d = Infinity;
+      for (let i = 0; i < vertices.length - 1; i++) {
+        const candidate = pointSegmentDistance(p, vertices[i], vertices[i + 1]);
+        if (candidate < d) d = candidate;
+      }
+      sum += d;
+      if (d > worst) worst = d;
+    }
+    if ((sum / samples.length) * zoom > Math.max(10, 0.05 * diagPx)) continue;
+    if (worst * zoom > Math.max(30, 0.15 * diagPx)) continue;
+    return { kind: 'polyline', points: vertices.map((p) => ({ x: p.x, y: p.y })), closed: false, crisp: true };
+  }
+  return null;
+}
+
+/**
+ * Find a triangle or quadrilateral by trying several RDP tolerances. Hand-drawn
+ * sides are rarely perfectly straight, so a single fixed tolerance either
+ * leaves noise corners behind or erases real ones. Each candidate is validated
+ * against the original contour; the simplest well-fitting polygon wins.
+ */
+function closedPolygon(points, zoom, unit, diagPx) {
+  const factors = [0.026, 0.034, 0.045, 0.058, 0.073, 0.09];
+  let best = null;
+  for (const factor of factors) {
+    const eps = Math.max(2.6 * unit, factor * (diagPx / zoom));
+    const simple = simplifyClosed(points, eps, unit);
+    if (simple.length !== 3 && simple.length !== 4) continue;
+    const count = simple.length;
+    const perimeter = polygonLength(simple);
+    const minSide = Math.max(8 * unit, 0.055 * perimeter);
+    if (perimeter <= 0 || polygonArea(simple) <= 0) continue;
+    let valid = true;
+    for (let i = 0; i < count; i++) {
+      if (dist(simple[i], simple[(i + 1) % count]) < minSide) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+    const turns = [];
+    for (let i = 0; i < count; i++) {
+      const prev = simple[(i - 1 + count) % count];
+      const cur = simple[i];
+      const next = simple[(i + 1) % count];
+      turns.push(angleBetween(subtract(cur, prev), subtract(next, cur)));
+    }
+    if (turns.some((turn) => turn < 14 * DEG || turn > 166 * DEG)) continue;
+    const area = polygonArea(simple);
+    if (area * zoom * zoom < 160) continue;
+    const stats = polygonResidual(points, simple, zoom);
+    if (stats.meanPx > Math.max(8.5, 0.048 * diagPx)) continue;
+    if (stats.maxPx > Math.max(24, 0.13 * diagPx)) continue;
+    const candidate = {
+      count,
+      score: stats.meanPx + stats.maxPx * 0.15,
+      shape: {
+        kind: count === 3 ? 'triangle' : 'quad',
+        points: simple.concat([simple[0]]).map((p) => ({ x: p.x, y: p.y })),
+        closed: true,
+        crisp: true
+      }
+    };
+    if (!best) best = candidate;
+    else if (candidate.count < best.count) best = candidate;
+    else if (candidate.count === best.count && candidate.score < best.score) best = candidate;
+  }
+  return best ? best.shape : null;
 }
 
 function lineShape(points, zoom, unit) {
@@ -526,14 +664,37 @@ function lineShape(points, zoom, unit) {
   const chord = dist(first, last);
   if (chord * zoom < 24) return null;
   const len = pathLength(points);
-  if (len < 1e-9 || chord / len < 0.84) return null;
+  if (len < 1e-9 || chord / len < 0.8) return null;
+  // Fit the line through the cloud instead of only the noisy endpoints; a
+  // straight stroke whose first/last samples jitter should stay a line.
+  let mx = 0;
+  let my = 0;
+  for (const p of points) {
+    mx += p.x;
+    my += p.y;
+  }
+  mx /= points.length;
+  my /= points.length;
+  let cxx = 0;
+  let cxy = 0;
+  let cyy = 0;
+  for (const p of points) {
+    const dx = p.x - mx;
+    const dy = p.y - my;
+    cxx += dx * dx;
+    cxy += dx * dy;
+    cyy += dy * dy;
+  }
+  const angle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+  const ux = Math.cos(angle);
+  const uy = Math.sin(angle);
   let maxDeviation = 0;
   for (const p of points) {
-    const dev = pointSegmentDistance(p, first, last);
+    const dev = Math.abs((p.x - mx) * uy - (p.y - my) * ux);
     if (dev > maxDeviation) maxDeviation = dev;
   }
   const chordPx = chord * zoom;
-  const tolerated = Math.max(4.5 / zoom, 0.035 * chord);
+  const tolerated = Math.max(7 / zoom, 0.06 * chord);
   if (maxDeviation > tolerated) return null;
   return {
     kind: 'line',
@@ -551,12 +712,14 @@ function arcShape(points, zoom, unit) {
   if (!fit) return null;
   const rPx = fit.r * zoom;
   if (rPx > 9000 || rPx < 8) return null;
-  if (fit.meanErr * zoom > Math.max(1.7, 0.022 * rPx)) return null;
-  if (fit.maxErr * zoom > Math.max(5.5, 0.11 * rPx)) return null;
+  const chord = dist(points[0], points[points.length - 1]);
+  if (fit.r < chord * 0.42) return null;
+  if (fit.meanErr * zoom > Math.max(2.2, 0.03 * rPx)) return null;
+  if (fit.maxErr * zoom > Math.max(7, 0.14 * rPx)) return null;
   const sweepInfo = unwrapSweep(points, fit.cx, fit.cy);
   const sweepDeg = Math.abs(sweepInfo.sweep) / DEG;
-  if (sweepDeg < 16 || sweepDeg > 348) return null;
-  if (sweepInfo.traveled > Math.abs(sweepInfo.sweep) * 1.6) return null;
+  if (sweepDeg < 12 || sweepDeg > 350) return null;
+  if (sweepInfo.traveled > Math.abs(sweepInfo.sweep) * 1.8) return null;
   const count = clamp(Math.round((sweepDeg / 360) * 160), 10, 180);
   const arc = arcPoints(fit.cx, fit.cy, fit.r, sweepInfo.start, sweepInfo.sweep, count);
   return { kind: 'arc', points: arc, closed: false, crisp: true };
@@ -570,7 +733,7 @@ function arcShape(points, zoom, unit) {
 export function recognizeShape(rawPoints, options = {}) {
   const zoom = Number.isFinite(options.zoom) && options.zoom > 0 ? options.zoom : 1;
   const unit = 1 / zoom;
-  const minSizePx = Number.isFinite(options.minSizePx) ? options.minSizePx : 38;
+  const minSizePx = Number.isFinite(options.minSizePx) ? options.minSizePx : 32;
   if (!Array.isArray(rawPoints) || rawPoints.length < 6) return null;
   const extracted = [];
   for (let i = 0; i + 2 < rawPoints.length; i += 3) {
@@ -586,20 +749,18 @@ export function recognizeShape(rawPoints, options = {}) {
   if (box.diag * zoom < minSizePx || length * zoom < minSizePx) return null;
 
   const gap = dist(points[0], points[points.length - 1]);
-  const closedTol = Math.max(14 * unit, 0.16 * box.diag);
+  const closedTol = Math.max(22 * unit, 0.24 * box.diag);
   const isClosed = gap <= closedTol;
 
   if (isClosed) {
-    const epsClosed = Math.max(3 * unit, 0.028 * box.diag);
-    const simple = simplifyClosed(points, epsClosed, unit);
-    if (simple.length === 3 || simple.length === 4) {
-      const poly = closedPolygon(simple, unit);
-      if (poly) return poly;
-    }
+    const rect = rectangleHypothesis(points, zoom, unit);
+    if (rect) return rect;
     const ellipse = fitEllipse(points, zoom, unit);
     if (ellipse) {
       return { kind: 'ellipse', points: ellipse.points, closed: true, crisp: true };
     }
+    const poly = closedPolygon(points, zoom, unit, box.diag * zoom);
+    if (poly) return poly;
     return null;
   }
 
@@ -633,3 +794,16 @@ export function shapePivot(shape) {
   const first = shape.points[0];
   return { x: first.x, y: first.y };
 }
+
+/** Exposed for the geometry test harness; not used by the app UI. */
+export const __shapeInternals = {
+  rdp,
+  simplifyClosed,
+  fitEllipse,
+  fitCircle,
+  closedPolygon,
+  openPolyline,
+  arcShape,
+  lineShape,
+  boundsOf
+};

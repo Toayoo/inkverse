@@ -8,7 +8,7 @@ import {
 } from './geometry.js';
 import { isHexColor } from './settings.js';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const DEFAULT_BACKGROUND = Object.freeze({
   style: 'dots',
@@ -30,7 +30,8 @@ export function createLayer(name = '图层 1') {
     visible: true,
     opacity: 1,
     strokes: [],
-    fills: []
+    fills: [],
+    images: []
   };
 }
 
@@ -127,6 +128,27 @@ export function normalizeFill(raw) {
   };
 }
 
+/** A user-inserted raster image placed in a layer, drawn under its strokes. */
+export function normalizeImage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  const data = typeof raw.data === 'string' ? raw.data : '';
+  if (![x, y, width, height].every(Number.isFinite)) return null;
+  if (width <= 0 || height <= 0) return null;
+  if (!data.startsWith('data:image/') || data.length > 20_000_000) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : makeId('image'),
+    x,
+    y,
+    width,
+    height,
+    data
+  };
+}
+
 export function normalizeLayer(raw, index = 0) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const strokes = [];
@@ -143,6 +165,13 @@ export function normalizeLayer(raw, index = 0) {
       if (fill) fills.push(fill);
     }
   }
+  const images = [];
+  if (Array.isArray(src.images)) {
+    for (const item of src.images) {
+      const image = normalizeImage(item);
+      if (image) images.push(image);
+    }
+  }
   const opacity = Number(src.opacity);
   const name = typeof src.name === 'string' && src.name.trim() ? src.name.trim().slice(0, 48) : `图层 ${index + 1}`;
   return {
@@ -151,7 +180,8 @@ export function normalizeLayer(raw, index = 0) {
     visible: src.visible !== false,
     opacity: Number.isFinite(opacity) ? clamp(opacity, 0, 1) : 1,
     strokes,
-    fills
+    fills,
+    images
   };
 }
 
@@ -211,6 +241,9 @@ export function duplicateNotebook(source) {
     for (const fill of layer.fills || []) {
       fill.id = makeId('fill');
     }
+    for (const image of layer.images || []) {
+      image.id = makeId('image');
+    }
   }
   copy.activeLayerId = idMap.get(source.activeLayerId) || copy.layers[copy.layers.length - 1].id;
   const title = typeof source.title === 'string' ? source.title.trim() : '';
@@ -242,6 +275,13 @@ export function nextLayerName(note) {
   return `图层 ${index}`;
 }
 
+export function nextImageLayerName(note) {
+  const names = new Set(note.layers.map((layer) => layer.name));
+  let index = 1;
+  while (names.has(`图片 ${index}`)) index += 1;
+  return `图片 ${index}`;
+}
+
 /** World bounds of all ink on visible layers, or null when the note is empty. */
 export function contentBounds(note, options = {}) {
   const visibleOnly = options.visibleOnly !== false;
@@ -253,6 +293,9 @@ export function contentBounds(note, options = {}) {
     }
     for (const fill of layer.fills || []) {
       bounds = unionBounds(bounds, [fill.x, fill.y, fill.x + fill.width, fill.y + fill.height]);
+    }
+    for (const image of layer.images || []) {
+      bounds = unionBounds(bounds, [image.x, image.y, image.x + image.width, image.y + image.height]);
     }
   }
   return bounds;

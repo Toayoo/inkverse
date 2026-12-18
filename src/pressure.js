@@ -29,3 +29,23 @@ export function penPressureOrNull(event) {
   if (!event || event.pointerType !== 'pen') return null;
   return validPressure(event.pressure);
 }
+
+/**
+ * Normalized Apple Pencil force forwarded by the native iOS shell. Native
+ * events can arrive just before or just after the web PointerEvent; use the
+ * most recent reading only while it is fresh. A finished reading is accepted
+ * for the final stroke sample, but not for starting a new stroke.
+ *
+ * @param {{gotNative?:boolean, phase?:string, force?:number, lastAt?:number}} native
+ * @param {number} now `performance.now()` on the JS side
+ * @param {{allowEnded?:boolean, maxAge?:number}} options
+ */
+export function usableNativeForce(native, now = 0, options = {}) {
+  if (!native || native.gotNative !== true) return null;
+  const phase = native.phase;
+  if (phase !== 'began' && phase !== 'moved' && phase !== 'ended') return null;
+  if (options.allowEnded !== true && phase === 'ended') return null;
+  const maxAge = Number.isFinite(options.maxAge) ? options.maxAge : 220;
+  if (!Number.isFinite(native.lastAt) || now - native.lastAt > maxAge) return null;
+  return validPressure(native.force);
+}

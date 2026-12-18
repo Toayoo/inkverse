@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chooseEventPressure, penPressureOrNull } from '../src/pressure.js';
+import { chooseEventPressure, penPressureOrNull, usableNativeForce } from '../src/pressure.js';
 
 test('coalesced pen samples with zero pressure inherit the dispatched pressure', () => {
   const main = { pointerType: 'pen', pressure: 0.82 };
@@ -30,4 +30,15 @@ test('missing pressure falls back to last known, then neutral', () => {
 test('pressure is clamped to a safe 0.02-1 range', () => {
   assert.equal(chooseEventPressure({ pointerType: 'pen', pressure: 0.01 }), 0.02);
   assert.equal(chooseEventPressure({ pointerType: 'pen', pressure: 9 }), 1);
+});
+
+test('native Pencil force is used while fresh and not after a finished stroke', () => {
+  const began = { gotNative: true, force: 0.42, phase: 'began', lastAt: 1000 };
+  assert.equal(usableNativeForce(began, 1040), 0.42);
+  const ended = { gotNative: true, force: 0.67, phase: 'ended', lastAt: 1200 };
+  assert.equal(usableNativeForce(ended, 1220), null, 'an ended reading should not start a new stroke');
+  assert.equal(usableNativeForce(ended, 1220, { allowEnded: true }), 0.67);
+  assert.equal(usableNativeForce(began, 1500), null, 'stale native readings should be ignored');
+  assert.equal(usableNativeForce({ gotNative: false, force: 0.5, phase: 'moved', lastAt: 1000 }, 1000), null);
+  assert.equal(usableNativeForce({ gotNative: true, force: 0, phase: 'moved', lastAt: 1000 }, 1000), null);
 });

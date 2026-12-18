@@ -2776,3 +2776,37 @@ input[type="range"]::-moz-range-thumb {
     flex: 1 1 100%;
   }
 }
+
+.pressure-source {
+  display: block;
+  margin-top: 4px !important;
+  color: var(--accent) !important;
+  font-size: 10.5px !important;
+  line-height: 1.45;
+}
+
+.pressure-source[data-source="web"] {
+  color: var(--muted) !important;
+}
+
+/* Keep the note title readable on phones after adding the image action. */
+@media (max-width: 700px) {
+  #topbar .top-actions .icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+  }
+
+  #topbar .top-actions {
+    gap: 0;
+  }
+
+  #topbar .top-divider {
+    height: 22px;
+    margin: 0 2px;
+  }
+
+  #topbar .top-left {
+    min-width: 0;
+  }
+}
