@@ -10,6 +10,7 @@ import {
   nextLayerName,
   normalizeBackground,
   normalizeCamera,
+  normalizeFill,
   normalizeLayer,
   normalizeNotebook,
   normalizeStroke,
@@ -92,7 +93,7 @@ test('notebook normalization keeps the active layer valid and upper-cases colour
   assert.equal(notebook.activeLayerId, 'b');
   assert.equal(notebook.background.color, '#FFFFFF');
   assert.equal(notebook.background.ink, '#123ABC');
-  assert.equal(notebook.schemaVersion, 1);
+  assert.equal(notebook.schemaVersion, 2);
   assert.deepEqual(notebook.camera, { x: 3, y: 4, zoom: 2 });
   assert.equal(notebook.preview, 'data:image/jpeg;base64,abc');
   const imported = normalizeNotebook({ id: 'note-1', layers: [] }, { newId: true });
@@ -129,4 +130,40 @@ test('content bounds include visible layers only and nextLayerName avoids collis
   names.layers = [createLayer('图层 1'), createLayer('图层 2'), createLayer('图层 4')];
   assert.equal(nextLayerName(names), '图层 5');
   assert.equal(notebookTitle({ title: '  ' }), '未命名笔记');
+});
+
+test('stroke brush snapshots and crisp flags survive normalization', () => {
+  const stroke = normalizeStroke({
+    tool: 'custom_grain',
+    crisp: true,
+    brush: { minWidth: 0.2, pressureCurve: 2, grain: 0.8, tip: 'flat', taperStart: 0.4, taperEnd: 0.3, blend: 'multiply' },
+    points: [0, 0, 0.5, 10, 10, 0.7]
+  });
+  assert.equal(stroke.tool, 'custom_grain');
+  assert.equal(stroke.crisp, true);
+  assert.equal(stroke.brush.grain, 0.8);
+  assert.equal(stroke.brush.tip, 'flat');
+  assert.equal(stroke.brush.blend, 'multiply');
+  assert.equal(stroke.brush.erase, false);
+  const old = normalizeStroke({ tool: 'pen', points: [0, 0, 0.5] });
+  assert.equal(old.brush, undefined);
+  assert.equal(old.crisp, undefined);
+});
+
+test('fill patches normalize and join content bounds and duplication', () => {
+  const fill = normalizeFill({ id: 'fill-1', x: 100, y: 200, width: 40, height: 30, data: 'data:image/png;base64,AAAA' });
+  assert.equal(fill.id, 'fill-1');
+  assert.equal(normalizeFill({ x: 0, y: 0, width: 1, height: 1, data: 'not-an-image' }), null);
+  assert.equal(normalizeFill({ x: 0, y: 0, width: 0, height: 1, data: 'data:image/png;base64,AAAA' }), null);
+  const note = createNotebook('带填充');
+  note.layers[0].fills.push(fill);
+  note.layers[0].strokes.push(sampleStroke());
+  const bounds = contentBounds(note);
+  assert.ok(bounds[2] >= 140 && bounds[3] >= 230);
+  const layer = normalizeLayer({ fills: [fill, { bad: true }] }, 0);
+  assert.equal(layer.fills.length, 1);
+  const copy = duplicateNotebook(note);
+  assert.equal(copy.layers[0].fills.length, 1);
+  assert.notEqual(copy.layers[0].fills[0].id, fill.id);
+  assert.equal(copy.layers[0].fills[0].data, fill.data);
 });

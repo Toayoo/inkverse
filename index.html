@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#12151A">
-  <meta name="description" content="墨界 Inkverse：为 iPad 打造的免费开源无限画布手写笔记应用，支持 Apple Pencil 压感、图层与离线使用。">
+  <meta name="description" content="墨界 Inkverse：为 iPad 打造的免费开源无限画布手写笔记应用，支持 Apple Pencil 压感、自制笔刷、QuickShape 形状识别、拖色填充、图层与离线使用。">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -28,6 +28,11 @@
           <span id="saveState" class="save-state" aria-live="polite"><i></i><span id="saveLabel">已保存</span></span>
         </div>
       </div>
+
+      <div class="top-center">
+        <div id="brushBar" class="brush-bar glass" role="toolbar" aria-label="笔刷快捷栏"></div>
+      </div>
+
       <div class="top-actions">
         <button id="btnUndo" class="icon-btn" type="button" aria-label="撤销" title="撤销 (⌘Z)">
           <svg class="icon"><use href="#i-undo"></use></svg>
@@ -42,16 +47,7 @@
         <button class="icon-btn labeled" type="button" data-open-tab="layers" aria-label="图层" title="图层">
           <svg class="icon"><use href="#i-layers"></use></svg><span class="btn-label">图层</span>
         </button>
-        <button class="icon-btn labeled" type="button" data-open-tab="paper" aria-label="纸张" title="纸张背景">
-          <svg class="icon"><use href="#i-paper"></use></svg><span class="btn-label">纸张</span>
-        </button>
-        <button id="btnMobilePanel" class="icon-btn mobile-only" type="button" aria-label="打开工具面板" title="工具面板">
-          <svg class="icon"><use href="#i-sliders"></use></svg>
-        </button>
-        <button id="btnExport" class="icon-btn labeled" type="button" aria-label="导出与备份" title="导出与备份">
-          <svg class="icon"><use href="#i-export"></use></svg><span class="btn-label">导出</span>
-        </button>
-        <button class="icon-btn" type="button" data-open-tab="settings" aria-label="设置" title="设置">
+        <button class="icon-btn" type="button" data-open-tab="settings" aria-label="设置" title="设置 · 纸张与导出">
           <svg class="icon"><use href="#i-settings"></use></svg>
         </button>
       </div>
@@ -60,27 +56,25 @@
     <main id="stage">
       <canvas id="canvas" aria-label="无限画布"></canvas>
 
-      <div class="tool-rail glass" role="toolbar" aria-label="画笔工具">
-        <button class="tool-btn" type="button" data-tool="pen" aria-label="钢笔" title="钢笔 · 压感">
-          <svg class="icon"><use href="#i-pen"></use></svg>
-        </button>
-        <button class="tool-btn" type="button" data-tool="pencil" aria-label="铅笔" title="铅笔">
-          <svg class="icon"><use href="#i-pencil"></use></svg>
-        </button>
-        <button class="tool-btn" type="button" data-tool="marker" aria-label="马克笔" title="马克笔">
-          <svg class="icon"><use href="#i-marker"></use></svg>
-        </button>
-        <button class="tool-btn" type="button" data-tool="highlighter" aria-label="荧光笔" title="荧光笔">
-          <svg class="icon"><use href="#i-highlighter"></use></svg>
-        </button>
-        <button class="tool-btn" type="button" data-tool="eraser" aria-label="橡皮" title="橡皮 · 只擦当前图层">
-          <svg class="icon"><use href="#i-eraser"></use></svg>
-        </button>
-        <span class="rail-divider" aria-hidden="true"></span>
-        <button id="colorBtn" class="color-btn" type="button" aria-label="当前颜色，点按更换" title="颜色">
-          <span id="colorSwatch"></span>
-        </button>
-      </div>
+      <aside id="quickPanel" class="quick-panel glass" aria-label="快捷调节">
+        <div class="quick-color-row">
+          <button id="quickColorWell" class="quick-color-well" type="button" aria-label="当前颜色。点按更换颜色，按住拖到封闭区域填充" title="点按选色 · 按住拖到封闭区域填充">
+            <span id="quickColorSwatch"></span>
+          </button>
+          <button id="quickEyedropper" class="quick-icon-btn" type="button" aria-label="吸管：从画布取色" title="吸管：从画布取色 (I)" aria-pressed="false">
+            <svg class="icon"><use href="#i-eyedropper"></use></svg>
+          </button>
+        </div>
+        <div id="quickRecentColors" class="quick-recents" role="group" aria-label="最近颜色"></div>
+        <label class="quick-slider">
+          <span class="quick-slider-label">粗细 <b id="quickSizeValue">5</b></span>
+          <input id="quickSize" type="range" min="1" max="120" step="1" value="5" aria-label="笔刷粗细">
+        </label>
+        <label class="quick-slider">
+          <span class="quick-slider-label">不透明度 <b id="quickOpacityValue">100%</b></span>
+          <input id="quickOpacity" type="range" min="2" max="100" step="1" value="100" aria-label="笔刷不透明度">
+        </label>
+      </aside>
 
       <div class="zoom-cluster glass" role="group" aria-label="画布缩放">
         <button id="zoomOut" type="button" aria-label="缩小" title="缩小">
@@ -102,7 +96,6 @@
             <button type="button" data-tab="brush" class="tab-btn active">笔刷</button>
             <button type="button" data-tab="color" class="tab-btn">颜色</button>
             <button type="button" data-tab="layers" class="tab-btn">图层</button>
-            <button type="button" data-tab="paper" class="tab-btn">纸张</button>
             <button type="button" data-tab="settings" class="tab-btn" aria-label="设置">
               <svg class="icon"><use href="#i-settings"></use></svg>
             </button>
@@ -125,8 +118,8 @@
               <canvas id="brushPreview" width="608" height="244"></canvas>
             </div>
             <label class="range-field">
-              <span class="range-label">大小 <b id="brushSizeValue">4</b></span>
-              <input id="brushSize" type="range" min="1" max="120" step="1" value="4">
+              <span class="range-label">大小 <b id="brushSizeValue">5</b></span>
+              <input id="brushSize" type="range" min="1" max="120" step="1" value="5">
             </label>
             <label class="range-field">
               <span class="range-label">不透明度 <b id="brushOpacityValue">100%</b></span>
@@ -136,26 +129,59 @@
               <span class="range-label">平滑 <b id="brushSmoothingValue">35%</b></span>
               <input id="brushSmoothing" type="range" min="0" max="100" step="1" value="35">
             </label>
+            <div class="brush-actions">
+              <button id="btnDupBrush" class="btn ghost small" type="button">
+                <svg class="icon"><use href="#i-copy"></use></svg>复制为自制笔刷
+              </button>
+              <button id="btnEditBrush" class="btn ghost small hidden" type="button">
+                <svg class="icon"><use href="#i-sliders"></use></svg>编辑参数
+              </button>
+              <button id="btnDeleteBrush" class="icon-btn small danger hidden" type="button" aria-label="删除自制笔刷" title="删除自制笔刷">
+                <svg class="icon"><use href="#i-trash"></use></svg>
+              </button>
+            </div>
             <p class="tip" id="brushPressureTip">压感已开启：力度会改变笔迹粗细，可在「设置」中关闭。</p>
+            <p class="tip" id="brushCustomHint">自制笔刷会自动加入顶部快捷栏。修改或删除笔刷不会改变已经画好的笔迹。</p>
           </section>
 
           <section class="tab-panel" data-panel="color">
             <div class="color-current">
               <label class="big-swatch-label" title="打开系统取色器">
-                <input id="colorPicker" type="color" aria-label="自定义颜色">
+                <input id="colorPicker" type="color" aria-label="系统取色器">
                 <span id="bigSwatch" class="big-swatch"></span>
               </label>
               <div class="color-meta">
                 <strong>当前颜色</strong>
                 <code id="colorHex">#23262D</code>
-                <small>点按色块打开系统取色器</small>
+                <small>色环选色相，方块调浓淡；点色块也可打开系统取色器</small>
               </div>
+            </div>
+            <div class="wheel-block">
+              <canvas id="colorRing" class="color-wheel" width="480" height="480" aria-label="色相环，拖动选择色相"></canvas>
+              <canvas id="colorSquare" class="color-square" width="480" height="480" aria-label="饱和度与明度方块，拖动调整颜色"></canvas>
+            </div>
+            <div class="rgb-fields">
+              <label class="rgb-field">
+                <span class="rgb-name">R</span>
+                <input id="rgbR" type="range" min="0" max="255" step="1" value="35" aria-label="红色通道">
+                <b id="rgbRValue">35</b>
+              </label>
+              <label class="rgb-field">
+                <span class="rgb-name">G</span>
+                <input id="rgbG" type="range" min="0" max="255" step="1" value="38" aria-label="绿色通道">
+                <b id="rgbGValue">38</b>
+              </label>
+              <label class="rgb-field">
+                <span class="rgb-name">B</span>
+                <input id="rgbB" type="range" min="0" max="255" step="1" value="45" aria-label="蓝色通道">
+                <b id="rgbBValue">45</b>
+              </label>
             </div>
             <div class="section-title">常用颜色</div>
             <div id="palette" class="swatch-grid" role="group" aria-label="常用颜色"></div>
             <div class="section-title">最近使用</div>
             <div id="recentColors" class="swatch-grid" role="group" aria-label="最近使用的颜色"></div>
-            <p class="tip">荧光笔使用正片叠底混合，叠在文字上也不会挡住下面的笔迹。</p>
+            <p class="tip">左侧的吸管可以直接在画布上取色；按住左侧颜色圆点，拖到封闭图形内松手即可填充。荧光笔使用正片叠底混合，叠在文字上也不会挡住下面的笔迹。</p>
           </section>
 
           <section class="tab-panel" data-panel="layers">
@@ -184,50 +210,85 @@
             <p class="tip">上面的图层盖在下面的图层之上。橡皮只擦除当前图层，先选中要擦的图层。</p>
           </section>
 
-          <section class="tab-panel" data-panel="paper">
-            <div id="paperOptions" class="paper-options" role="group" aria-label="纸张样式"></div>
-            <div class="color-fields">
-              <label class="color-field">
-                <span>纸张颜色</span>
-                <input id="paperColor" type="color" aria-label="纸张颜色">
-              </label>
-              <label class="color-field" id="gridColorField">
-                <span>网格颜色</span>
-                <input id="gridColor" type="color" aria-label="网格颜色">
-              </label>
-            </div>
-            <label class="range-field compact" id="spacingField">
-              <span class="range-label">网格间距 <b id="spacingValue">32</b></span>
-              <input id="paperSpacing" type="range" min="12" max="96" step="4" value="32">
-            </label>
-            <p class="tip">画布向四面八方无限延伸，纸张和网格会一直铺下去，没有页面边界。</p>
-          </section>
-
           <section class="tab-panel" data-panel="settings">
-            <div class="setting-row">
-              <div>
-                <strong>单指绘画</strong>
-                <small>关闭时：单指拖动画布，双指缩放；开启后可以用一根手指书写，双指仍然可以导航。</small>
+            <div class="settings-section">
+              <div class="section-title">绘图</div>
+              <div class="setting-row">
+                <div>
+                  <strong>单指绘画</strong>
+                  <small>关闭时：单指拖动画布，双指缩放；开启后可以用一根手指书写，双指仍然可以导航。</small>
+                </div>
+                <button id="switchFingerDraw" class="switch" type="button" role="switch" aria-checked="false" aria-label="单指绘画"><span></span></button>
               </div>
-              <button id="switchFingerDraw" class="switch" type="button" role="switch" aria-checked="false" aria-label="单指绘画"><span></span></button>
-            </div>
-            <div class="setting-row">
-              <div>
-                <strong>Apple Pencil 压感</strong>
-                <small>关闭后，新画的笔迹使用固定粗细；已经画好的笔迹不会改变。</small>
+              <div class="setting-row">
+                <div>
+                  <strong>Apple Pencil 压感</strong>
+                  <small>关闭后，新画的笔迹使用固定粗细；已经画好的笔迹不会改变。</small>
+                </div>
+                <button id="switchPressure" class="switch" type="button" role="switch" aria-checked="true" aria-label="压感"><span></span></button>
               </div>
-              <button id="switchPressure" class="switch" type="button" role="switch" aria-checked="true" aria-label="压感"><span></span></button>
+              <div class="setting-row">
+                <div>
+                  <strong>QuickShape 形状识别</strong>
+                  <small>画完保持笔不抬，停住片刻即可吸附成直线、弧线、折线、圆/椭圆、三角形或四边形。吸附后继续拖动可缩放旋转，抬笔确认。</small>
+                </div>
+                <button id="switchShapeRecognition" class="switch" type="button" role="switch" aria-checked="true" aria-label="形状识别"><span></span></button>
+              </div>
+              <label class="range-field compact" id="shapeHoldField">
+                <span class="range-label">吸附等待时长 <b id="shapeHoldValue">0.46 秒</b></span>
+                <input id="shapeHold" type="range" min="300" max="900" step="20" value="460">
+              </label>
             </div>
+
+            <div class="settings-section">
+              <div class="section-title">纸张</div>
+              <div id="paperOptions" class="paper-options" role="group" aria-label="纸张样式"></div>
+              <div class="color-fields">
+                <label class="color-field">
+                  <span>纸张颜色</span>
+                  <input id="paperColor" type="color" aria-label="纸张颜色">
+                </label>
+                <label class="color-field" id="gridColorField">
+                  <span>网格颜色</span>
+                  <input id="gridColor" type="color" aria-label="网格颜色">
+                </label>
+              </div>
+              <label class="range-field compact" id="spacingField">
+                <span class="range-label">网格间距 <b id="spacingValue">32</b></span>
+                <input id="paperSpacing" type="range" min="12" max="96" step="4" value="32">
+              </label>
+              <p class="tip">画布向四面八方无限延伸，纸张和网格会一直铺下去，没有页面边界。</p>
+            </div>
+
+            <div class="settings-section">
+              <div class="section-title">拖色填充</div>
+              <div class="setting-row">
+                <div>
+                  <strong>参考全部可见图层</strong>
+                  <small>关闭时只以当前图层的笔迹为边界；开启后，其他可见图层的笔迹也能作为填充边界。颜色仍会填到当前图层。</small>
+                </div>
+                <button id="switchFillReferenceAll" class="switch" type="button" role="switch" aria-checked="false" aria-label="填充参考全部图层"><span></span></button>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="section-title">导出与备份</div>
+              <button id="btnExport" class="btn ghost wide" type="button">
+                <svg class="icon"><use href="#i-export"></use></svg>导出与备份…
+              </button>
+              <p class="tip">纸张、导出与备份已经集中到这里。导出会保存到「文件」或打开系统分享面板。</p>
+            </div>
+
             <div class="install-tip">
               <strong>把它装进 iPad</strong>
               <p>在 Safari 中打开本页面，点分享按钮，选择「添加到主屏幕」。以后从主屏幕启动即可全屏使用，断网也能继续写。</p>
             </div>
             <div class="install-tip subtle">
               <strong>数据在你自己的设备上</strong>
-              <p>笔记只保存在这个浏览器里，不会上传到任何服务器。清理 Safari 网站数据会删除笔记，请定期用「导出 → 备份笔记」保存文件。</p>
+              <p>笔记只保存在这个浏览器里，不会上传到任何服务器。清理 Safari 网站数据会删除笔记，请定期用「设置 → 导出与备份」保存文件。</p>
             </div>
             <button id="btnClearAll" class="btn danger wide" type="button">清除全部数据</button>
-            <p class="version">墨界 Inkverse v1.0.0 · MIT 开源</p>
+            <p class="version">墨界 Inkverse v2.0.0 · MIT 开源</p>
           </section>
         </div>
       </aside>
@@ -241,9 +302,10 @@
           </div>
         </div>
         <ul>
-          <li><b>Apple Pencil</b> 直接书写，压感已开启</li>
+          <li><b>顶部中间</b> 选笔刷，<b>左侧</b> 调粗细、透明度和取色</li>
+          <li><b>Apple Pencil</b> 直接书写；画完停住可吸附成规整形状</li>
           <li><b>双指</b> 拖动平移、捏合缩放，画布无限延伸</li>
-          <li><b>右上角</b> 调节笔刷、颜色、图层与导出</li>
+          <li><b>拖色填充</b> 按住左侧颜色圆点拖进封闭图形；<b>纸张与导出</b> 在设置里</li>
         </ul>
         <button id="dismissHint" class="btn primary small" type="button">开始书写</button>
         <button id="closeHint" class="icon-btn small hint-close" type="button" aria-label="关闭提示">
@@ -253,6 +315,10 @@
 
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
       <div id="cursorRing" class="cursor-ring" aria-hidden="true"></div>
+      <div id="fillGhost" class="fill-ghost hidden" aria-hidden="true">
+        <span id="fillGhostSwatch"></span>
+        <em>拖到封闭区域松开填充</em>
+      </div>
     </main>
   </div>
 
@@ -308,11 +374,78 @@
         </button>
         <button id="exportBackup" class="export-item" type="button">
           <span class="export-item-icon"><svg class="icon"><use href="#i-file"></use></svg></span>
-          <span><strong>备份笔记文件</strong><small>可再次导入，保留全部笔迹与图层</small></span>
+          <span><strong>备份笔记文件</strong><small>可再次导入，保留全部笔迹、填充与图层</small></span>
           <svg class="icon chevron"><use href="#i-chevron"></use></svg>
         </button>
       </div>
+      <div id="exportBusy" class="export-busy hidden" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="exportBusyLabel">正在生成…</span>
+      </div>
       <button id="closeExport" class="btn ghost wide" type="button">取消</button>
+    </div>
+  </div>
+
+  <div id="brushEditorOverlay" class="overlay modal hidden" role="dialog" aria-modal="true" aria-labelledby="brushEditorTitle">
+    <div class="modal-card brush-editor-card">
+      <div class="brush-editor-head">
+        <div>
+          <h3 id="brushEditorTitle">编辑自制笔刷</h3>
+          <p class="modal-desc">调整参数可实时预览。保存后新笔迹使用新参数，已经画好的笔迹保持不变。</p>
+        </div>
+        <button id="btnCloseBrushEditor" class="icon-btn small" type="button" aria-label="关闭笔刷编辑">
+          <svg class="icon"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+      <div class="brush-editor-scroll">
+      <div class="preview-box">
+        <canvas id="brushEditPreview" width="608" height="244"></canvas>
+      </div>
+      <label class="editor-field">
+        <span>名称</span>
+        <input id="brushEditName" type="text" maxlength="24" autocomplete="off" spellcheck="false" placeholder="给笔刷起个名字">
+      </label>
+      <div class="editor-row">
+        <span>笔尖形状</span>
+        <div class="segmented" id="brushEditTip" role="group" aria-label="笔尖形状">
+          <button type="button" data-tip="round" class="active">圆头</button>
+          <button type="button" data-tip="flat">平头</button>
+        </div>
+      </div>
+      <label class="range-field compact">
+        <span class="range-label">最小粗细 <b id="brushEditMinWidthValue">40%</b></span>
+        <input id="brushEditMinWidth" type="range" min="5" max="100" step="1" value="40">
+      </label>
+      <label class="range-field compact">
+        <span class="range-label">压感曲线 <b id="brushEditCurveValue">0.85</b></span>
+        <input id="brushEditCurve" type="range" min="0.2" max="3" step="0.05" value="0.85">
+      </label>
+      <label class="range-field compact">
+        <span class="range-label">颗粒纹理 <b id="brushEditGrainValue">0%</b></span>
+        <input id="brushEditGrain" type="range" min="0" max="100" step="1" value="0">
+      </label>
+      <div class="editor-two-col">
+        <label class="range-field compact">
+          <span class="range-label">起笔收锋 <b id="brushEditTaperStartValue">0%</b></span>
+          <input id="brushEditTaperStart" type="range" min="0" max="100" step="1" value="0">
+        </label>
+        <label class="range-field compact">
+          <span class="range-label">收笔收锋 <b id="brushEditTaperEndValue">0%</b></span>
+          <input id="brushEditTaperEnd" type="range" min="0" max="100" step="1" value="0">
+        </label>
+      </div>
+      <div class="editor-row">
+        <span>混合方式</span>
+        <select id="brushEditBlend" class="editor-select">
+          <option value="source-over">正常</option>
+          <option value="multiply">正片叠底</option>
+        </select>
+      </div>
+      </div>
+      <div class="modal-actions brush-editor-actions">
+        <button id="brushEditCancel" class="btn ghost" type="button">取消</button>
+        <button id="brushEditSave" class="btn primary" type="button">保存笔刷</button>
+      </div>
     </div>
   </div>
 
@@ -334,7 +467,7 @@
     <defs>
       <symbol id="i-library" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
       <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v1"/></symbol>
-      <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0-6 6v1"/></symbol>
+      <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 1-6 6v1"/></symbol>
       <symbol id="i-brush" viewBox="0 0 24 24"><path d="M14.5 4.5 19.5 9.5"/><path d="m4 20 6.5-1.5L20 9l-5-5L5.5 13.5 4 20Z"/><path d="m9.5 9.5 5 5"/></symbol>
       <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></symbol>
       <symbol id="i-paper" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h8M8 16h5"/></symbol>
@@ -346,6 +479,8 @@
       <symbol id="i-marker" viewBox="0 0 24 24"><path d="M15.5 3.5 20.5 8.5 10 19H5v-5L15.5 3.5Z"/><path d="m13 6 5 5"/><path d="M5 19h7"/></symbol>
       <symbol id="i-highlighter" viewBox="0 0 24 24"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></symbol>
       <symbol id="i-eraser" viewBox="0 0 24 24"><path d="m7 21-4.3-4.3a2 2 0 0 1 0-2.8L13.3 3.3a2 2 0 0 1 2.8 0l4.6 4.6a2 2 0 0 1 0 2.8L10 21"/><path d="m22 21-9-9"/><path d="M10 21H3"/></symbol>
+      <symbol id="i-eraser-stroke" viewBox="0 0 24 24"><path d="M4 15c4-7 9-8 16-5"/><path d="m5 5 14 14"/><path d="m19 5-8 8"/></symbol>
+      <symbol id="i-eyedropper" viewBox="0 0 24 24"><path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
       <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
       <symbol id="i-fit" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>

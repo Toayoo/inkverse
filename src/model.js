@@ -1,4 +1,4 @@
-import { TOOL_ORDER, TOOLS } from './brushes.js';
+import { TOOL_ORDER, TOOLS, sanitizeRenderSpec } from './brushes.js';
 import {
   clamp,
   clampZoom,
@@ -8,7 +8,7 @@ import {
 } from './geometry.js';
 import { isHexColor } from './settings.js';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const DEFAULT_BACKGROUND = Object.freeze({
   style: 'dots',
@@ -29,7 +29,8 @@ export function createLayer(name = '图层 1') {
     name,
     visible: true,
     opacity: 1,
-    strokes: []
+    strokes: [],
+    fills: []
   };
 }
 
@@ -72,7 +73,10 @@ export function normalizeCamera(raw) {
 
 export function normalizeStroke(raw) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.points)) return null;
-  const tool = TOOL_ORDER.includes(raw.tool) ? raw.tool : 'pen';
+  const rawTool = typeof raw.tool === 'string' ? raw.tool : '';
+  const hasCustomBrush =
+    raw.brush && typeof raw.brush === 'object' && rawTool && rawTool !== 'unknown';
+  const tool = TOOL_ORDER.includes(rawTool) || /^custom_/.test(rawTool) || hasCustomBrush ? rawTool : 'pen';
   const points = [];
   for (let i = 0; i + 2 < raw.points.length; i += 3) {
     const x = raw.points[i];
@@ -82,11 +86,11 @@ export function normalizeStroke(raw) {
     points.push(x, y, p);
   }
   if (points.length < 3) return null;
-  const spec = TOOLS[tool];
+  const spec = TOOLS[tool] || TOOLS.pen;
   const size = Number(raw.size);
   const opacity = Number(raw.opacity);
   const smoothing = Number(raw.smoothing);
-  return {
+  const stroke = {
     id: typeof raw.id === 'string' && raw.id ? raw.id : makeId('stroke'),
     tool,
     color: colorOr(raw.color, '#23262D'),
@@ -94,6 +98,32 @@ export function normalizeStroke(raw) {
     opacity: Number.isFinite(opacity) ? clamp(opacity, 0.02, 1) : spec.defaultOpacity,
     smoothing: Number.isFinite(smoothing) ? clamp(smoothing, 0, 1) : spec.defaultSmoothing,
     points
+  };
+  if (raw.brush && typeof raw.brush === 'object') {
+    stroke.brush = sanitizeRenderSpec(raw.brush, TOOLS[tool] || TOOLS.pen);
+  }
+  if (raw.crisp === true) stroke.crisp = true;
+  return stroke;
+}
+
+/** Raster fill patch stored underneath the ink strokes of a layer. */
+export function normalizeFill(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  const width = Number(raw.width);
+  const height = Number(raw.height);
+  const data = typeof raw.data === 'string' ? raw.data : '';
+  if (![x, y, width, height].every(Number.isFinite)) return null;
+  if (width <= 0 || height <= 0) return null;
+  if (!data.startsWith('data:image/') || data.length > 16_000_000) return null;
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : makeId('fill'),
+    x,
+    y,
+    width,
+    height,
+    data
   };
 }
 
@@ -106,6 +136,13 @@ export function normalizeLayer(raw, index = 0) {
       if (stroke) strokes.push(stroke);
     }
   }
+  const fills = [];
+  if (Array.isArray(src.fills)) {
+    for (const item of src.fills) {
+      const fill = normalizeFill(item);
+      if (fill) fills.push(fill);
+    }
+  }
   const opacity = Number(src.opacity);
   const name = typeof src.name === 'string' && src.name.trim() ? src.name.trim().slice(0, 48) : `图层 ${index + 1}`;
   return {
@@ -113,7 +150,8 @@ export function normalizeLayer(raw, index = 0) {
     name,
     visible: src.visible !== false,
     opacity: Number.isFinite(opacity) ? clamp(opacity, 0, 1) : 1,
-    strokes
+    strokes,
+    fills
   };
 }
 
@@ -170,6 +208,9 @@ export function duplicateNotebook(source) {
     for (const stroke of layer.strokes) {
       stroke.id = makeId('stroke');
     }
+    for (const fill of layer.fills || []) {
+      fill.id = makeId('fill');
+    }
   }
   copy.activeLayerId = idMap.get(source.activeLayerId) || copy.layers[copy.layers.length - 1].id;
   const title = typeof source.title === 'string' ? source.title.trim() : '';
@@ -209,6 +250,9 @@ export function contentBounds(note, options = {}) {
     if (visibleOnly && !layer.visible) continue;
     for (const stroke of layer.strokes) {
       bounds = unionBounds(bounds, strokePointBounds(stroke));
+    }
+    for (const fill of layer.fills || []) {
+      bounds = unionBounds(bounds, [fill.x, fill.y, fill.x + fill.width, fill.y + fill.height]);
     }
   }
   return bounds;

@@ -1,4 +1,11 @@
-import { TOOL_ORDER, toolOf } from './brushes.js';
+import {
+  BUILTIN_BRUSH_ORDER,
+  ERASER_ORDER,
+  TOOL_ORDER,
+  brushSnapshot,
+  brushSpecOf,
+  toolOf
+} from './brushes.js';
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
@@ -8,6 +15,7 @@ import {
   fitCameraToBounds,
   makeId,
   screenToWorld,
+  viewWorldRect,
   zoomAroundScreen
 } from './geometry.js';
 import {
@@ -25,17 +33,29 @@ import {
 } from './model.js';
 import {
   SceneRenderer,
+  clearFillImageCache,
   drawBrushPreview,
+  preloadFillImages,
+  registerFillImage,
+  renderInkMask,
   renderNotebookToCanvas
 } from './renderer.js';
 import {
   PAPER_STYLES,
   PALETTE,
   createDefaultSettings,
+  customBrushSpec,
+  hexToRgb,
   isHexColor,
-  normalizeSettings
+  normalizeSettings,
+  rgbToHex
 } from './settings.js';
 import { Store } from './store.js';
+import { ColorWheel } from './color-wheel.js';
+import { buildFillPatchRGBA, floodFillRegion, FILL_ALPHA_THRESHOLD } from './fill.js';
+import { recognizeShape, shapePivot } from './shapes.js';
+import { hitTestStroke } from './erase.js';
+import { chooseEventPressure, penPressureOrNull } from './pressure.js';
 
 /* ------------------------------------------------------------------ */
 /* Elements                                                            */
@@ -54,10 +74,16 @@ const dom = {
   btnUndo: $('#btnUndo'),
   btnRedo: $('#btnRedo'),
   btnExport: $('#btnExport'),
-  btnMobilePanel: $('#btnMobilePanel'),
-  toolButtons: $$('[data-tool]'),
-  colorBtn: $('#colorBtn'),
-  colorSwatch: $('#colorSwatch'),
+  brushBar: $('#brushBar'),
+  toolButtons: [],
+  quickColorWell: $('#quickColorWell'),
+  quickColorSwatch: $('#quickColorSwatch'),
+  quickEyedropper: $('#quickEyedropper'),
+  quickRecentColors: $('#quickRecentColors'),
+  quickSize: $('#quickSize'),
+  quickSizeValue: $('#quickSizeValue'),
+  quickOpacity: $('#quickOpacity'),
+  quickOpacityValue: $('#quickOpacityValue'),
   zoomOut: $('#zoomOut'),
   zoomIn: $('#zoomIn'),
   zoomLabel: $('#zoomLabel'),
@@ -77,9 +103,21 @@ const dom = {
   brushSmoothing: $('#brushSmoothing'),
   brushSmoothingValue: $('#brushSmoothingValue'),
   brushPressureTip: $('#brushPressureTip'),
+  brushCustomHint: $('#brushCustomHint'),
+  btnDupBrush: $('#btnDupBrush'),
+  btnEditBrush: $('#btnEditBrush'),
+  btnDeleteBrush: $('#btnDeleteBrush'),
   colorPicker: $('#colorPicker'),
   bigSwatch: $('#bigSwatch'),
   colorHex: $('#colorHex'),
+  colorRing: $('#colorRing'),
+  colorSquare: $('#colorSquare'),
+  rgbR: $('#rgbR'),
+  rgbRValue: $('#rgbRValue'),
+  rgbG: $('#rgbG'),
+  rgbGValue: $('#rgbGValue'),
+  rgbB: $('#rgbB'),
+  rgbBValue: $('#rgbBValue'),
   palette: $('#palette'),
   recentColors: $('#recentColors'),
   layerOpacity: $('#layerOpacity'),
@@ -99,12 +137,19 @@ const dom = {
   spacingField: $('#spacingField'),
   switchFingerDraw: $('#switchFingerDraw'),
   switchPressure: $('#switchPressure'),
+  switchShapeRecognition: $('#switchShapeRecognition'),
+  shapeHold: $('#shapeHold'),
+  shapeHoldValue: $('#shapeHoldValue'),
+  shapeHoldField: $('#shapeHoldField'),
+  switchFillReferenceAll: $('#switchFillReferenceAll'),
   btnClearAll: $('#btnClearAll'),
   hintCard: $('#hintCard'),
   dismissHint: $('#dismissHint'),
   closeHint: $('#closeHint'),
   toast: $('#toast'),
   cursorRing: $('#cursorRing'),
+  fillGhost: $('#fillGhost'),
+  fillGhostSwatch: $('#fillGhostSwatch'),
   libraryOverlay: $('#libraryOverlay'),
   libraryGrid: $('#libraryGrid'),
   libraryEmpty: $('#libraryEmpty'),
@@ -116,7 +161,27 @@ const dom = {
   exportViewPng: $('#exportViewPng'),
   exportAllPng: $('#exportAllPng'),
   exportBackup: $('#exportBackup'),
+  exportBusy: $('#exportBusy'),
+  exportBusyLabel: $('#exportBusyLabel'),
   closeExport: $('#closeExport'),
+  brushEditorOverlay: $('#brushEditorOverlay'),
+  btnCloseBrushEditor: $('#btnCloseBrushEditor'),
+  brushEditPreview: $('#brushEditPreview'),
+  brushEditName: $('#brushEditName'),
+  brushEditTip: $('#brushEditTip'),
+  brushEditMinWidth: $('#brushEditMinWidth'),
+  brushEditMinWidthValue: $('#brushEditMinWidthValue'),
+  brushEditCurve: $('#brushEditCurve'),
+  brushEditCurveValue: $('#brushEditCurveValue'),
+  brushEditGrain: $('#brushEditGrain'),
+  brushEditGrainValue: $('#brushEditGrainValue'),
+  brushEditTaperStart: $('#brushEditTaperStart'),
+  brushEditTaperStartValue: $('#brushEditTaperStartValue'),
+  brushEditTaperEnd: $('#brushEditTaperEnd'),
+  brushEditTaperEndValue: $('#brushEditTaperEndValue'),
+  brushEditBlend: $('#brushEditBlend'),
+  brushEditCancel: $('#brushEditCancel'),
+  brushEditSave: $('#brushEditSave'),
   modalOverlay: $('#modalOverlay'),
   modalTitle: $('#modalTitle'),
   modalMessage: $('#modalMessage'),
@@ -159,10 +224,23 @@ let saveChain = Promise.resolve();
 let saveErrorShown = false;
 let modalResolver = null;
 let modalState = null;
+let modalCloseTimer = 0;
+let exportCloseTimer = 0;
+let libraryCloseTimer = 0;
+let brushEditorCloseTimer = 0;
+let hintHideTimer = 0;
 let switching = false;
 let exporting = false;
 let resizeRaf = 0;
 let stageRect = { left: 0, top: 0, width: 1, height: 1 };
+let colorWheel = null;
+let eyedropperActive = false;
+let fillDrag = null;
+let suppressColorClick = false;
+let colorClickSuppressTimer = 0;
+let brushEditId = null;
+let brushEditDraft = null;
+let exportBusyLabel = '';
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -187,6 +265,64 @@ function isTextInput(target) {
 function isInteractiveTarget(target) {
   if (!(target instanceof Element)) return false;
   return !!target.closest('button, a, input, textarea, select, [contenteditable], [role="button"], [role="switch"]');
+}
+
+function motionMs(ms) {
+  try {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 0;
+  } catch {
+    // Ignore media-query failures.
+  }
+  return ms;
+}
+
+function isCustomBrushId(id) {
+  return settings.customBrushes.some((brush) => brush.id === id);
+}
+
+function toolSpecForId(id) {
+  const custom = settings.customBrushes.find((brush) => brush.id === id);
+  if (custom) return customBrushSpec(custom);
+  return toolOf(id);
+}
+
+function activeBrushSpec() {
+  return toolSpecForId(settings.activeTool);
+}
+
+function isSelectableTool(id) {
+  return TOOL_ORDER.includes(id) || isCustomBrushId(id);
+}
+
+function strokeIsInlineEraser(stroke) {
+  return brushSpecOf(stroke.tool, stroke.brush).erase === true;
+}
+
+function layerHasInlineEraser(layer) {
+  return layer.strokes.some(strokeIsInlineEraser);
+}
+
+/**
+ * Raster fill patches decode asynchronously after loading a notebook. Kick
+ * off decoding and repaint once they are ready.
+ */
+function requestFillPreload(target = note) {
+  if (!target || !target.layers) return;
+  let hasFills = false;
+  for (const layer of target.layers) {
+    if (layer.fills && layer.fills.length) {
+      hasFills = true;
+      break;
+    }
+  }
+  if (!hasFills) return;
+  preloadFillImages(target)
+    .then(() => {
+      if (note !== target || mode !== 'idle') return;
+      displayDirty = true;
+      requestFrame();
+    })
+    .catch((error) => console.warn('填充图像加载失败', error));
 }
 
 function blurActiveElement() {
@@ -243,13 +379,6 @@ function paintToBlob(canvas, type = 'image/png', quality = undefined) {
       reject(error);
     }
   });
-}
-
-function updateToolRail() {
-  for (const button of dom.toolButtons) {
-    button.classList.toggle('active', button.dataset.tool === settings.activeTool);
-  }
-  dom.colorSwatch.style.background = settings.color;
 }
 
 function updateHistoryButtons() {
@@ -376,11 +505,15 @@ function processFrame() {
   frameId = null;
   if (!note || cameraAnim) return;
   if (mode === 'draw' && draw) {
+    if (draw.objectErase) {
+      if (displayDirty) renderFull();
+      return;
+    }
     renderLiveFrame(draw);
     return;
   }
   if (mode === 'nav' && nav) {
-    renderer.drawSnapshot(camera, nav.snapshotCamera, note.background.color);
+    renderer.renderNavigation(note, camera, nav.snapshotCamera);
     updateZoomLabel();
     return;
   }
@@ -408,7 +541,7 @@ function renderLiveFrame(d) {
     layer &&
     layer.visible &&
     layer.opacity >= 0.999 &&
-    !toolOf(d.stroke.tool).erase;
+    brushSpecOf(d.stroke.tool, d.stroke.brush).erase !== true;
   if (canBackdrop) {
     const ok = renderer.renderLiveOverBackdrop(camera, d.stroke);
     if (ok) return;
@@ -474,7 +607,7 @@ function animateCameraTo(target, duration = 240) {
       y: from.y + (to.y - from.y) * ease,
       zoom: from.zoom * Math.pow(to.zoom / from.zoom, ease)
     };
-    renderer.drawSnapshot(camera, snapCamera, note.background.color);
+    renderer.renderNavigation(note, camera, snapCamera);
     updateZoomLabel();
     if (t < 1) {
       anim.raf = requestAnimationFrame(tick);
@@ -552,7 +685,7 @@ function hideCursorRing() {
 }
 
 function updateCursorRing(event) {
-  if (!note || mode !== 'idle' || event.pointerType === 'touch') {
+  if (!note || mode !== 'idle' || event.pointerType === 'touch' || eyedropperActive) {
     hideCursorRing();
     return;
   }
@@ -578,22 +711,41 @@ function updateCursorRing(event) {
 
 function showHint() {
   if (settings.seenHint) return;
+  clearTimeout(hintHideTimer);
+  hintHideTimer = 0;
+  dom.hintCard.classList.remove('is-hiding');
   dom.hintCard.classList.remove('hidden');
   hintVisible = true;
 }
 
 function hideHint() {
   if (!hintVisible) return;
-  dom.hintCard.classList.add('hidden');
   hintVisible = false;
   if (!settings.seenHint) {
     settings.seenHint = true;
     scheduleSettingsSave();
   }
+  clearTimeout(hintHideTimer);
+  dom.hintCard.classList.add('is-hiding');
+  const wait = motionMs(170);
+  if (wait <= 0) {
+    dom.hintCard.classList.add('hidden');
+    dom.hintCard.classList.remove('is-hiding');
+    hintHideTimer = 0;
+  } else {
+    hintHideTimer = setTimeout(() => {
+      hintHideTimer = 0;
+      dom.hintCard.classList.add('hidden');
+      dom.hintCard.classList.remove('is-hiding');
+    }, wait);
+  }
 }
 
 function openModal(options) {
   return new Promise((resolve) => {
+    clearTimeout(modalCloseTimer);
+    modalCloseTimer = 0;
+    dom.modalOverlay.classList.remove('hidden', 'is-closing');
     modalResolver = resolve;
     modalState = {
       hasInput: !!options.input,
@@ -611,7 +763,6 @@ function openModal(options) {
     dom.modalConfirm.textContent = options.confirmText || '确定';
     dom.modalConfirm.className = options.danger ? 'btn danger' : 'btn primary';
     dom.modalCancel.classList.toggle('hidden', options.hideCancel === true);
-    dom.modalOverlay.classList.remove('hidden');
     requestAnimationFrame(() => {
       if (options.input) {
         dom.modalInput.focus();
@@ -629,7 +780,20 @@ function closeModal(result) {
   modalResolver = null;
   modalState = null;
   blurActiveElement();
-  dom.modalOverlay.classList.add('hidden');
+  clearTimeout(modalCloseTimer);
+  dom.modalOverlay.classList.add('is-closing');
+  const wait = motionMs(185);
+  if (wait <= 0) {
+    dom.modalOverlay.classList.add('hidden');
+    dom.modalOverlay.classList.remove('is-closing');
+    modalCloseTimer = 0;
+  } else {
+    modalCloseTimer = setTimeout(() => {
+      modalCloseTimer = 0;
+      dom.modalOverlay.classList.add('hidden');
+      dom.modalOverlay.classList.remove('is-closing');
+    }, wait);
+  }
   resolve(result);
 }
 
@@ -646,13 +810,25 @@ function promptDialog(options) {
 /* ------------------------------------------------------------------ */
 
 function activeToolSettings() {
-  return settings.tools[settings.activeTool];
+  let current = settings.tools[settings.activeTool];
+  if (!current) {
+    const spec = activeBrushSpec();
+    current = {
+      size: spec.defaultSize || 5,
+      opacity: spec.defaultOpacity ?? 0.92,
+      smoothing: spec.defaultSmoothing ?? 0.35
+    };
+    settings.tools[settings.activeTool] = current;
+  }
+  return current;
 }
 
 function drawPreview() {
   const toolSettings = activeToolSettings();
+  const spec = activeBrushSpec();
   drawBrushPreview(dom.brushPreview, {
     tool: settings.activeTool,
+    spec,
     size: toolSettings.size,
     opacity: toolSettings.opacity,
     smoothing: toolSettings.smoothing,
@@ -669,29 +845,286 @@ function updateBrushPressureTip() {
 
 function updateBrushUI() {
   if (!note) return;
-  const spec = toolOf(settings.activeTool);
+  const spec = activeBrushSpec();
   const toolSettings = activeToolSettings();
+  const custom = isCustomBrushId(settings.activeTool);
+  const objectEraser = spec.objectEraser === true;
   dom.brushToolIcon.setAttribute('href', `#${spec.icon}`);
   dom.brushToolName.textContent = spec.name;
-  dom.brushToolDesc.textContent = spec.description;
+  dom.brushToolDesc.textContent = custom
+    ? `自制笔刷 · 颗粒 ${Math.round((spec.grain || 0) * 100)}%${spec.tip === 'flat' ? ' · 平头' : ''}`
+    : spec.description;
   dom.brushSize.value = String(toolSettings.size);
   dom.brushSizeValue.textContent = String(toolSettings.size);
   dom.brushOpacity.value = String(Math.round(toolSettings.opacity * 100));
   dom.brushOpacityValue.textContent = `${Math.round(toolSettings.opacity * 100)}%`;
   dom.brushSmoothing.value = String(Math.round(toolSettings.smoothing * 100));
   dom.brushSmoothingValue.textContent = `${Math.round(toolSettings.smoothing * 100)}%`;
+  dom.brushOpacity.disabled = objectEraser;
+  dom.brushSmoothing.disabled = objectEraser;
+  dom.brushOpacity.closest('.range-field')?.classList.toggle('disabled-field', objectEraser);
+  dom.brushSmoothing.closest('.range-field')?.classList.toggle('disabled-field', objectEraser);
+  dom.quickSize.value = String(toolSettings.size);
+  dom.quickSizeValue.textContent = String(toolSettings.size);
+  dom.quickOpacity.value = String(Math.round(toolSettings.opacity * 100));
+  dom.quickOpacityValue.textContent = `${Math.round(toolSettings.opacity * 100)}%`;
+  dom.quickOpacity.disabled = objectEraser;
+  dom.quickOpacity.closest('.quick-slider')?.classList.toggle('disabled-field', objectEraser);
+  const canCustomize = !spec.erase && !spec.objectEraser;
+  dom.btnDupBrush.classList.toggle('hidden', !canCustomize);
+  dom.btnEditBrush.classList.toggle('hidden', !custom);
+  dom.btnDeleteBrush.classList.toggle('hidden', !custom);
+  dom.brushCustomHint.classList.toggle('hidden', !canCustomize);
   updateBrushPressureTip();
   drawPreview();
 }
 
+function updateToolRail() {
+  for (const button of dom.toolButtons) {
+    button.classList.toggle('active', button.dataset.tool === settings.activeTool);
+  }
+  dom.quickColorSwatch.style.background = settings.color;
+}
+
+function buildBrushBar() {
+  if (!dom.brushBar) return;
+  dom.brushBar.replaceChildren();
+  const ids = [...BUILTIN_BRUSH_ORDER, ...ERASER_ORDER, ...settings.customBrushes.map((brush) => brush.id)];
+  for (const id of ids) {
+    const spec = toolSpecForId(id);
+    const custom = isCustomBrushId(id);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `brush-quick${custom ? ' is-custom' : ''}${settings.activeTool === id ? ' active' : ''}`;
+    button.dataset.tool = id;
+    button.title = custom ? `自制笔刷：${spec.name}` : `${spec.name} · ${spec.description || ''}`;
+    button.setAttribute('aria-label', custom ? `自制笔刷 ${spec.name}` : spec.name);
+    button.innerHTML = `<svg class="icon" aria-hidden="true"><use href="#${spec.icon}"></use></svg><span class="quick-label"></span>`;
+    $('.quick-label', button).textContent = spec.name;
+    button.addEventListener('click', () => selectTool(id));
+    dom.brushBar.append(button);
+  }
+  const addButton = document.createElement('button');
+  addButton.type = 'button';
+  addButton.className = 'brush-quick brush-quick-add';
+  addButton.title = '制作自制笔刷：先选一个内置笔刷，再在笔刷面板里复制';
+  addButton.setAttribute('aria-label', '制作自制笔刷');
+  addButton.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span class="quick-label">自制</span>';
+  addButton.addEventListener('click', () => {
+    openInspector('brush');
+    toast('先选一支笔，再点「复制为自制笔刷」', 2400);
+  });
+  dom.brushBar.append(addButton);
+  dom.toolButtons = $$('[data-tool]', dom.brushBar);
+  updateToolRail();
+}
+
 function selectTool(toolId) {
-  if (!TOOL_ORDER.includes(toolId) || mode !== 'idle') return;
+  if (!isSelectableTool(toolId) || mode !== 'idle') return;
+  if (eyedropperActive) setEyedropperActive(false);
   if (settings.activeTool !== toolId) {
     settings.activeTool = toolId;
     scheduleSettingsSave();
   }
   updateToolRail();
   updateBrushUI();
+}
+
+function uniqueBrushName(base) {
+  const names = new Set(settings.customBrushes.map((brush) => brush.name));
+  const stem = (String(base || '自制笔刷').trim() || '自制笔刷').slice(0, 19);
+  if (!names.has(stem)) return stem;
+  for (let i = 2; i < 100; i++) {
+    const candidate = `${stem} ${i}`.slice(0, 24);
+    if (!names.has(candidate)) return candidate;
+  }
+  return `${stem.slice(0, 16)} ${Date.now().toString(36).slice(-3)}`;
+}
+
+function createCustomBrushFromActive() {
+  if (!note || mode !== 'idle') return;
+  const spec = activeBrushSpec();
+  if (spec.erase || spec.objectEraser) {
+    toast('橡皮不能复制为自制笔刷');
+    return;
+  }
+  if (settings.customBrushes.length >= 40) {
+    toast('自制笔刷最多 40 支，先删除不用的吧');
+    return;
+  }
+  const toolSettings = activeToolSettings();
+  const sourceCustom = settings.customBrushes.find((brush) => brush.id === settings.activeTool);
+  const baseTool = sourceCustom
+    ? sourceCustom.baseTool || 'pen'
+    : BUILTIN_BRUSH_ORDER.includes(settings.activeTool)
+      ? settings.activeTool
+      : 'pen';
+  const custom = {
+    id: makeId('custom'),
+    name: uniqueBrushName(`${spec.name} 副本`),
+    baseTool,
+    minWidth: spec.minWidth,
+    pressureCurve: spec.pressureCurve,
+    grain: spec.grain || 0,
+    tip: spec.tip === 'flat' ? 'flat' : 'round',
+    taperStart: spec.taperStart || 0,
+    taperEnd: spec.taperEnd || 0,
+    blend: spec.blend === 'multiply' ? 'multiply' : 'source-over',
+    defaultSize: toolSettings.size,
+    defaultOpacity: toolSettings.opacity,
+    defaultSmoothing: toolSettings.smoothing
+  };
+  settings.customBrushes.push(custom);
+  settings.tools[custom.id] = {
+    size: toolSettings.size,
+    opacity: toolSettings.opacity,
+    smoothing: toolSettings.smoothing
+  };
+  settings.activeTool = custom.id;
+  scheduleSettingsSave();
+  buildBrushBar();
+  updateBrushUI();
+  if (activeTab === 'brush') refreshInspectorTab();
+  toast(`已创建「${custom.name}」· 可调整参数后保存`, 2000);
+  openBrushEditor(custom.id);
+}
+
+async function deleteActiveCustomBrush() {
+  if (!note || mode !== 'idle') return;
+  const id = settings.activeTool;
+  if (!isCustomBrushId(id)) return;
+  const target = settings.customBrushes.find((brush) => brush.id === id);
+  if (!target) return;
+  const confirmed = await confirmDialog({
+    title: `删除「${target.name}」？`,
+    message: '只会删除这支笔刷，已经用它画好的笔迹不会改变。',
+    confirmText: '删除',
+    danger: true
+  });
+  if (!confirmed || !isCustomBrushId(id)) return;
+  settings.customBrushes = settings.customBrushes.filter((brush) => brush.id !== id);
+  delete settings.tools[id];
+  if (settings.activeTool === id) settings.activeTool = 'pen';
+  if (brushEditId === id) closeBrushEditorOverlay();
+  scheduleSettingsSave();
+  buildBrushBar();
+  updateBrushUI();
+  if (activeTab === 'brush') refreshInspectorTab();
+  toast(`已删除自制笔刷「${target.name}」· 旧笔迹不受影响`, 2000);
+}
+
+function closeBrushEditorOverlay(callback = null) {
+  if (dom.brushEditorOverlay.classList.contains('hidden')) {
+    if (callback) callback();
+    return;
+  }
+  clearTimeout(brushEditorCloseTimer);
+  dom.brushEditorOverlay.classList.add('is-closing');
+  const wait = motionMs(185);
+  const finish = () => {
+    brushEditorCloseTimer = 0;
+    dom.brushEditorOverlay.classList.add('hidden');
+    dom.brushEditorOverlay.classList.remove('is-closing');
+    brushEditId = null;
+    brushEditDraft = null;
+    if (callback) callback();
+  };
+  if (wait <= 0) finish();
+  else brushEditorCloseTimer = setTimeout(finish, wait);
+}
+
+function updateBrushEditorLabels() {
+  if (!brushEditDraft) return;
+  dom.brushEditMinWidthValue.textContent = `${Math.round(brushEditDraft.minWidth * 100)}%`;
+  dom.brushEditCurveValue.textContent = Number(brushEditDraft.pressureCurve).toFixed(2);
+  dom.brushEditGrainValue.textContent = `${Math.round(brushEditDraft.grain * 100)}%`;
+  dom.brushEditTaperStartValue.textContent = `${Math.round(brushEditDraft.taperStart * 100)}%`;
+  dom.brushEditTaperEndValue.textContent = `${Math.round(brushEditDraft.taperEnd * 100)}%`;
+}
+
+function syncBrushEditorDraft() {
+  if (!brushEditDraft) return;
+  brushEditDraft.name = dom.brushEditName.value.trim().slice(0, 24);
+  brushEditDraft.minWidth = clamp(Number(dom.brushEditMinWidth.value) / 100, 0.05, 1);
+  brushEditDraft.pressureCurve = clamp(Number(dom.brushEditCurve.value), 0.2, 3);
+  brushEditDraft.grain = clamp(Number(dom.brushEditGrain.value) / 100, 0, 1);
+  brushEditDraft.taperStart = clamp(Number(dom.brushEditTaperStart.value) / 100, 0, 1);
+  brushEditDraft.taperEnd = clamp(Number(dom.brushEditTaperEnd.value) / 100, 0, 1);
+  brushEditDraft.blend = dom.brushEditBlend.value === 'multiply' ? 'multiply' : 'source-over';
+  updateBrushEditorLabels();
+}
+
+function updateBrushEditorPreview() {
+  if (!brushEditDraft || !brushEditId) return;
+  const toolSettings = settings.tools[brushEditId] || {
+    size: brushEditDraft.defaultSize || 6,
+    opacity: brushEditDraft.defaultOpacity || 0.9,
+    smoothing: brushEditDraft.defaultSmoothing || 0.35
+  };
+  const spec = customBrushSpec(brushEditDraft);
+  drawBrushPreview(dom.brushEditPreview, {
+    tool: brushEditId,
+    spec,
+    size: toolSettings.size,
+    opacity: toolSettings.opacity,
+    smoothing: toolSettings.smoothing,
+    color: settings.color,
+    pressure: settings.pressure
+  });
+}
+
+function openBrushEditor(id) {
+  const custom = settings.customBrushes.find((brush) => brush.id === id);
+  if (!custom) return;
+  brushEditId = id;
+  brushEditDraft = { ...custom };
+  clearTimeout(brushEditorCloseTimer);
+  brushEditorCloseTimer = 0;
+  dom.brushEditorOverlay.classList.remove('hidden', 'is-closing');
+  dom.brushEditName.value = custom.name;
+  dom.brushEditMinWidth.value = String(Math.round(custom.minWidth * 100));
+  dom.brushEditCurve.value = String(custom.pressureCurve);
+  dom.brushEditGrain.value = String(Math.round(custom.grain * 100));
+  dom.brushEditTaperStart.value = String(Math.round(custom.taperStart * 100));
+  dom.brushEditTaperEnd.value = String(Math.round(custom.taperEnd * 100));
+  dom.brushEditBlend.value = custom.blend;
+  for (const button of $$('button[data-tip]', dom.brushEditTip)) {
+    button.classList.toggle('active', button.dataset.tip === custom.tip);
+  }
+  updateBrushEditorLabels();
+  updateBrushEditorPreview();
+  requestAnimationFrame(() => dom.brushEditName.focus({ preventScroll: true }));
+}
+
+function saveBrushEditor() {
+  if (!brushEditDraft || !brushEditId) return;
+  syncBrushEditorDraft();
+  const custom = settings.customBrushes.find((brush) => brush.id === brushEditId);
+  if (!custom) {
+    closeBrushEditorOverlay();
+    return;
+  }
+  const name = brushEditDraft.name || uniqueBrushName(custom.name);
+  custom.name = name.slice(0, 24);
+  custom.minWidth = brushEditDraft.minWidth;
+  custom.pressureCurve = brushEditDraft.pressureCurve;
+  custom.grain = brushEditDraft.grain;
+  custom.tip = brushEditDraft.tip;
+  custom.taperStart = brushEditDraft.taperStart;
+  custom.taperEnd = brushEditDraft.taperEnd;
+  custom.blend = brushEditDraft.blend;
+  // Keep the stored defaults in step with the saved definition.
+  const instance = settings.tools[custom.id] || {};
+  custom.defaultSize = instance.size ?? custom.defaultSize;
+  custom.defaultOpacity = instance.opacity ?? custom.defaultOpacity;
+  custom.defaultSmoothing = instance.smoothing ?? custom.defaultSmoothing;
+  scheduleSettingsSave();
+  buildBrushBar();
+  updateBrushUI();
+  closeBrushEditorOverlay(() => {
+    if (activeTab === 'brush') refreshInspectorTab();
+    toast(`已保存自制笔刷「${custom.name}」`, 1800);
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -745,16 +1178,44 @@ function renderRecentColors() {
   }
 }
 
+function renderQuickRecentColors() {
+  if (!dom.quickRecentColors) return;
+  dom.quickRecentColors.replaceChildren();
+  const colors = settings.recentColors.slice(0, 4);
+  for (const color of colors) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'quick-recent-dot';
+    button.style.background = color;
+    button.title = color;
+    button.setAttribute('aria-label', `最近使用颜色 ${color}`);
+    button.addEventListener('click', () => applyColor(color, { recent: true }));
+    dom.quickRecentColors.append(button);
+  }
+  dom.quickRecentColors.classList.toggle('hidden', colors.length === 0);
+}
+
 function updateColorUI() {
   const current = settings.color.toUpperCase();
-  dom.colorSwatch.style.background = current;
+  dom.quickColorSwatch.style.background = current;
   dom.bigSwatch.style.background = current;
   dom.colorHex.textContent = current;
   if (dom.colorPicker.value.toUpperCase() !== current) dom.colorPicker.value = current;
+  const rgb = hexToRgb(current);
+  if (dom.rgbR) {
+    dom.rgbR.value = String(rgb.r);
+    dom.rgbG.value = String(rgb.g);
+    dom.rgbB.value = String(rgb.b);
+    dom.rgbRValue.textContent = String(rgb.r);
+    dom.rgbGValue.textContent = String(rgb.g);
+    dom.rgbBValue.textContent = String(rgb.b);
+  }
+  if (colorWheel) colorWheel.setColor(current);
   for (const swatch of $$('.swatch', dom.palette)) {
     swatch.classList.toggle('active', swatch.dataset.color === current);
   }
   renderRecentColors();
+  renderQuickRecentColors();
   for (const swatch of $$('.swatch', dom.recentColors)) {
     swatch.classList.toggle('active', swatch.dataset.color === current);
   }
@@ -768,6 +1229,30 @@ function applyColor(color, options = {}) {
   updateColorUI();
   if (note) drawPreview();
   scheduleSettingsSave();
+}
+
+function setEyedropperActive(next) {
+  eyedropperActive = !!next;
+  dom.quickEyedropper.classList.toggle('active', eyedropperActive);
+  dom.quickEyedropper.setAttribute('aria-pressed', eyedropperActive ? 'true' : 'false');
+  dom.stage.classList.toggle('eyedropper-active', eyedropperActive);
+  if (eyedropperActive) hideCursorRing();
+}
+
+function toggleEyedropper() {
+  if (!note || mode !== 'idle') return;
+  const next = !eyedropperActive;
+  setEyedropperActive(next);
+  if (next) toast('吸管：点画布任意位置取色', 1800);
+}
+
+function sampleEyedropperAt(point) {
+  if (!note) return;
+  ensureDisplay();
+  const hex = renderer.pickColor(point.x, point.y);
+  applyColor(hex, { recent: true });
+  setEyedropperActive(false);
+  toast(`已取色 ${hex}`, 1500);
 }
 
 /* ------------------------------------------------------------------ */
@@ -824,7 +1309,7 @@ function updateLayerUI() {
     name.type = 'button';
     name.className = 'layer-name';
     name.textContent = current.name;
-    name.title = `${current.name} · ${current.strokes.length} 笔`;
+    name.title = `${current.name} · ${current.strokes.length} 笔${current.fills && current.fills.length ? ` · ${current.fills.length} 处填充` : ''}`;
     name.addEventListener('click', (event) => {
       event.stopPropagation();
       selectLayer(current.id);
@@ -907,7 +1392,8 @@ function duplicateLayer() {
       ...stroke,
       id: makeId('stroke'),
       points: stroke.points.slice()
-    }))
+    })),
+    fills: (source.fills || []).map((fill) => ({ ...fill, id: makeId('fill') }))
   };
   note.layers.splice(index, 0, copy);
   note.activeLayerId = copy.id;
@@ -924,6 +1410,7 @@ function duplicateLayer() {
     }
   });
   afterLayerMutation();
+  requestFillPreload();
 }
 
 function moveLayer(direction) {
@@ -1088,6 +1575,12 @@ function updatePaperSpacing(value) {
 function updateSettingsUI() {
   dom.switchFingerDraw.setAttribute('aria-checked', settings.fingerDraw ? 'true' : 'false');
   dom.switchPressure.setAttribute('aria-checked', settings.pressure ? 'true' : 'false');
+  dom.switchShapeRecognition.setAttribute('aria-checked', settings.shapeRecognition ? 'true' : 'false');
+  dom.switchFillReferenceAll.setAttribute('aria-checked', settings.fillReferenceAll ? 'true' : 'false');
+  dom.shapeHold.value = String(settings.shapeHoldMs);
+  dom.shapeHoldValue.textContent = `${(settings.shapeHoldMs / 1000).toFixed(2)} 秒`;
+  dom.shapeHold.disabled = !settings.shapeRecognition;
+  dom.shapeHoldField.classList.toggle('disabled-field', !settings.shapeRecognition);
   updateBrushPressureTip();
 }
 
@@ -1099,13 +1592,16 @@ function refreshInspectorTab() {
   if (activeTab === 'brush') updateBrushUI();
   else if (activeTab === 'color') updateColorUI();
   else if (activeTab === 'layers') updateLayerUI();
-  else if (activeTab === 'paper') updatePaperUI();
-  else if (activeTab === 'settings') updateSettingsUI();
+  else if (activeTab === 'settings') {
+    updatePaperUI();
+    updateSettingsUI();
+  }
 }
 
 function openInspector(tab = activeTab, options = {}) {
-  const allowed = ['brush', 'color', 'layers', 'paper', 'settings'];
-  const nextTab = allowed.includes(tab) ? tab : 'brush';
+  const allowed = ['brush', 'color', 'layers', 'settings'];
+  const mapped = tab === 'paper' ? 'settings' : tab;
+  const nextTab = allowed.includes(mapped) ? mapped : 'brush';
   const isOpen = dom.inspector.classList.contains('open');
   if (options.toggle && isOpen && activeTab === nextTab) {
     closeInspector();
@@ -1184,9 +1680,11 @@ function setActiveNotebook(target) {
   history.redo.length = 0;
   note = target;
   camera = { ...normalizeCamera(target.camera) };
+  setEyedropperActive(false);
   updateAllNotebookUI();
   displayDirty = true;
   renderFull();
+  requestFillPreload(target);
   updateHistoryButtons();
   saveActiveId();
 }
@@ -1301,7 +1799,9 @@ function openLibraryOverlay() {
   capturePreview();
   hideCursorRing();
   hideHint();
-  dom.libraryOverlay.classList.remove('hidden');
+  clearTimeout(libraryCloseTimer);
+  libraryCloseTimer = 0;
+  dom.libraryOverlay.classList.remove('hidden', 'is-closing');
   renderLibraryGrid();
   if (persistenceOk) {
     flushSave();
@@ -1309,7 +1809,22 @@ function openLibraryOverlay() {
 }
 
 function closeLibraryOverlay() {
-  dom.libraryOverlay.classList.add('hidden');
+  if (dom.libraryOverlay.classList.contains('hidden')) return;
+  if (dom.libraryOverlay.classList.contains('is-closing')) return;
+  clearTimeout(libraryCloseTimer);
+  dom.libraryOverlay.classList.add('is-closing');
+  const wait = motionMs(200);
+  if (wait <= 0) {
+    dom.libraryOverlay.classList.add('hidden');
+    dom.libraryOverlay.classList.remove('is-closing');
+    libraryCloseTimer = 0;
+  } else {
+    libraryCloseTimer = setTimeout(() => {
+      libraryCloseTimer = 0;
+      dom.libraryOverlay.classList.add('hidden');
+      dom.libraryOverlay.classList.remove('is-closing');
+    }, wait);
+  }
 }
 
 async function createNewNotebook() {
@@ -1405,11 +1920,63 @@ async function deleteNotebook(id) {
 function openExportOverlay() {
   if (!note || mode !== 'idle') return;
   hideCursorRing();
-  dom.exportOverlay.classList.remove('hidden');
+  clearTimeout(exportCloseTimer);
+  exportCloseTimer = 0;
+  dom.exportOverlay.classList.remove('hidden', 'is-closing', 'is-busy');
+  dom.exportBusy.classList.add('hidden');
+  dom.closeExport.disabled = false;
+  for (const item of $$('.export-item', dom.exportOverlay)) {
+    item.disabled = false;
+    item.classList.remove('loading');
+    item.removeAttribute('aria-busy');
+  }
 }
 
-function closeExportOverlay() {
-  dom.exportOverlay.classList.add('hidden');
+function closeExportOverlay(immediate = false) {
+  if (dom.exportOverlay.classList.contains('hidden')) return;
+  if (exporting && !immediate) return;
+  clearTimeout(exportCloseTimer);
+  const wait = immediate ? 0 : motionMs(185);
+  if (wait <= 0) {
+    dom.exportOverlay.classList.add('hidden');
+    dom.exportOverlay.classList.remove('is-closing', 'is-busy');
+    dom.exportBusy.classList.add('hidden');
+    exportCloseTimer = 0;
+    return;
+  }
+  dom.exportOverlay.classList.remove('is-busy');
+  dom.exportOverlay.classList.add('is-closing');
+  exportCloseTimer = setTimeout(() => {
+    exportCloseTimer = 0;
+    dom.exportOverlay.classList.add('hidden');
+    dom.exportOverlay.classList.remove('is-closing', 'is-busy');
+    dom.exportBusy.classList.add('hidden');
+  }, wait);
+}
+
+function setExportBusy(busy, label = '', button = null) {
+  dom.exportOverlay.classList.toggle('is-busy', busy);
+  dom.exportBusy.classList.toggle('hidden', !busy);
+  if (busy) {
+    dom.exportBusyLabel.textContent = label || '正在生成…';
+    dom.closeExport.disabled = true;
+    for (const item of $$('.export-item', dom.exportOverlay)) {
+      item.disabled = true;
+      item.classList.remove('loading');
+      item.setAttribute('aria-busy', 'false');
+    }
+    if (button) {
+      button.classList.add('loading');
+      button.setAttribute('aria-busy', 'true');
+    }
+  } else {
+    dom.closeExport.disabled = false;
+    for (const item of $$('.export-item', dom.exportOverlay)) {
+      item.disabled = false;
+      item.classList.remove('loading');
+      item.removeAttribute('aria-busy');
+    }
+  }
 }
 
 async function deliverBlob(blob, filename, title) {
@@ -1465,11 +2032,22 @@ function reportExportResult(result, label) {
   else if (result === 'shared') toast(`已打开分享面板`);
 }
 
-async function exportCurrentViewPng() {
+/** Keep the generating state visible long enough to read as a transition. */
+async function waitExportFeedback(startedAt) {
+  const minimum = motionMs(260);
+  const elapsed = performance.now() - startedAt;
+  if (elapsed < minimum) {
+    await new Promise((resolve) => setTimeout(resolve, minimum - elapsed));
+  }
+}
+
+async function exportCurrentViewPng(button = null) {
   if (!note || exporting) return;
   exporting = true;
-  closeExportOverlay();
+  const startedAt = performance.now();
+  setExportBusy(true, '正在生成当前视图…', button);
   try {
+    await preloadFillImages(note);
     ensureDisplay();
     renderFull();
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -1481,7 +2059,10 @@ async function exportCurrentViewPng() {
     console.error('导出失败', error);
     toast('导出失败，请重试');
   } finally {
+    await waitExportFeedback(startedAt);
     exporting = false;
+    setExportBusy(false);
+    closeExportOverlay();
   }
 }
 
@@ -1497,17 +2078,18 @@ function exportSizeForBounds(bounds) {
   return { scale, width, height };
 }
 
-async function exportAllContentPng() {
+async function exportAllContentPng(button = null) {
   if (!note || exporting) return;
   exporting = true;
-  closeExportOverlay();
+  const startedAt = performance.now();
+  setExportBusy(true, '正在生成全部内容…', button);
   try {
+    await preloadFillImages(note);
     const bounds = contentBounds(note, { visibleOnly: true });
     if (!bounds) {
       toast('可见图层上还没有内容');
       return;
     }
-    toast('正在生成全部内容…', 1800);
     await new Promise((resolve) => setTimeout(resolve, 50));
     const { scale, width, height } = exportSizeForBounds(bounds);
     const exportCamera = {
@@ -1524,19 +2106,23 @@ async function exportAllContentPng() {
     console.error('导出全部内容失败', error);
     toast('生成大图失败，请重试');
   } finally {
+    await waitExportFeedback(startedAt);
     exporting = false;
+    setExportBusy(false);
+    closeExportOverlay();
   }
 }
 
-async function exportBackupFile() {
+async function exportBackupFile(button = null) {
   if (!note || exporting) return;
   exporting = true;
-  closeExportOverlay();
+  const startedAt = performance.now();
+  setExportBusy(true, '正在整理备份文件…', button);
   try {
     const clean = { ...note, preview: null };
     const payload = {
       format: 'inkverse-notebook',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       notebook: clean
     };
@@ -1548,7 +2134,10 @@ async function exportBackupFile() {
     console.error('导出备份失败', error);
     toast('导出备份失败，请重试');
   } finally {
+    await waitExportFeedback(startedAt);
     exporting = false;
+    setExportBusy(false);
+    closeExportOverlay();
   }
 }
 
@@ -1600,7 +2189,7 @@ async function handleImportFile(file) {
 async function clearAllData() {
   const confirmed = await confirmDialog({
     title: '清除全部数据？',
-    message: '所有笔记、图层、笔迹和设置都会被永久删除，无法恢复。\n建议先到「导出」里保存备份。',
+    message: '所有笔记、图层、笔迹、填充和设置都会被永久删除，无法恢复。\n建议先到「设置 → 导出与备份」保存备份。',
     confirmText: '全部清除',
     danger: true
   });
@@ -1628,7 +2217,10 @@ async function clearAllData() {
     }
   }
   notebooks.clear();
+  clearFillImageCache();
   settings = createDefaultSettings();
+  setEyedropperActive(false);
+  buildBrushBar();
   const fresh = createNotebook('我的无限笔记');
   notebooks.set(fresh.id, fresh);
   note = fresh;
@@ -1654,15 +2246,367 @@ async function clearAllData() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Drag colour to fill                                                 */
+/* ------------------------------------------------------------------ */
+
+function expandWorldRect(rect, factor) {
+  const cx = (rect[0] + rect[2]) / 2;
+  const cy = (rect[1] + rect[3]) / 2;
+  const halfW = ((rect[2] - rect[0]) * factor) / 2;
+  const halfH = ((rect[3] - rect[1]) * factor) / 2;
+  return [cx - halfW, cy - halfH, cx + halfW, cy + halfH];
+}
+
+/**
+ * Procreate-style colour drop: rasterise ink barriers near the current view,
+ * flood-fill the clicked connected region, and store the result as a small
+ * PNG patch underneath the active layer's strokes.
+ */
+function fillClosedRegionAt(point, color) {
+  if (!note || mode !== 'idle' || exporting) return;
+  if (!isHexColor(color)) return;
+  const layer = getActiveLayer(note);
+  if (!layer) return;
+  if (!layer.visible) {
+    toast('当前图层被隐藏了，请先在图层面板中显示它');
+    return;
+  }
+  const referenceLayerId = settings.fillReferenceAll ? null : layer.id;
+  const visible = viewWorldRect(camera, renderer.cssW, renderer.cssH);
+  const clickWorld = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  const baseScale = clamp(
+    Math.max(1.5, renderer.dpr * clamp(camera.zoom, 0.7, 2)),
+    1.5,
+    2.5
+  );
+  const maxPixels = 4_000_000;
+  const maxDim = 3000;
+  let rect = visible.slice();
+  let lastReason = 'unclosed';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const worldW = rect[2] - rect[0];
+    const worldH = rect[3] - rect[1];
+    if (!(worldW > 0) || !(worldH > 0)) break;
+    const scale = Math.min(
+      baseScale,
+      maxDim / worldW,
+      maxDim / worldH,
+      Math.sqrt(maxPixels / (worldW * worldH))
+    );
+    if (!(scale > 0)) break;
+    const pixelW = Math.max(1, Math.round(worldW * scale));
+    const pixelH = Math.max(1, Math.round(worldH * scale));
+    const maskCamera = {
+      x: (rect[0] + rect[2]) / 2,
+      y: (rect[1] + rect[3]) / 2,
+      zoom: scale
+    };
+    let maskCanvas;
+    try {
+      maskCanvas = renderInkMask(note, maskCamera, pixelW, pixelH, { layerId: referenceLayerId });
+    } catch (error) {
+      console.error('生成填充边界失败', error);
+      toast('生成填充边界失败，请重试');
+      return;
+    }
+    const maskCtx = maskCanvas.getContext('2d');
+    const rgba = maskCtx.getImageData(0, 0, pixelW, pixelH).data;
+    const seedX = Math.floor((clickWorld.x - maskCamera.x) * scale + pixelW / 2);
+    const seedY = Math.floor((clickWorld.y - maskCamera.y) * scale + pixelH / 2);
+    const region = floodFillRegion(rgba, pixelW, pixelH, seedX, seedY, FILL_ALPHA_THRESHOLD);
+    if (!region.ok) {
+      if (region.reason === 'blocked') lastReason = 'blocked';
+      else lastReason = 'outside';
+      break;
+    }
+    if (region.touchesEdge) {
+      lastReason = 'unclosed';
+      if (attempt < 2) {
+        rect = expandWorldRect(rect, 2);
+        continue;
+      }
+      break;
+    }
+    const patch = buildFillPatchRGBA(region.mask, pixelW, pixelH, region.bounds, color, 1);
+    const patchCanvas = document.createElement('canvas');
+    patchCanvas.width = patch.width;
+    patchCanvas.height = patch.height;
+    const patchCtx = patchCanvas.getContext('2d');
+    const imageData = patchCtx.createImageData(patch.width, patch.height);
+    imageData.data.set(patch.data);
+    patchCtx.putImageData(imageData, 0, 0);
+    const fill = {
+      id: makeId('fill'),
+      x: maskCamera.x + (patch.pixelX - pixelW / 2) / scale,
+      y: maskCamera.y + (patch.pixelY - pixelH / 2) / scale,
+      width: patch.width / scale,
+      height: patch.height / scale,
+      data: patchCanvas.toDataURL('image/png')
+    };
+    registerFillImage(fill, patchCanvas);
+    if (!Array.isArray(layer.fills)) layer.fills = [];
+    const index = layer.fills.length;
+    layer.fills.push(fill);
+    pushHistory({
+      label: '拖色填充',
+      undo: () => {
+        const at = layer.fills.lastIndexOf(fill);
+        if (at >= 0) layer.fills.splice(at, 1);
+      },
+      redo: () => {
+        layer.fills.splice(Math.min(index, layer.fills.length), 0, fill);
+      }
+    });
+    afterHistoryChange();
+    return;
+  }
+  if (lastReason === 'blocked') {
+    toast('这里是笔迹或边界，请把颜色拖到封闭区域里面的空白处', 2600);
+  } else {
+    toast('没有找到封闭区域：请确认图形已经闭合，或到设置里开启「参考全部可见图层」', 3200);
+  }
+}
+
+function updateFillGhost() {
+  if (!fillDrag) return;
+  dom.fillGhost.style.left = `${fillDrag.clientX}px`;
+  dom.fillGhost.style.top = `${fillDrag.clientY}px`;
+}
+
+function endFillDrag(commit, event = null) {
+  if (!fillDrag) return;
+  const drag = fillDrag;
+  fillDrag = null;
+  dom.fillGhost.classList.add('hidden');
+  dom.quickColorWell.classList.remove('dragging');
+  try {
+    dom.quickColorWell.releasePointerCapture(drag.pointerId);
+  } catch {
+    // Capture may already be gone.
+  }
+  if (!commit || !drag.active) return;
+  suppressColorClick = true;
+  clearTimeout(colorClickSuppressTimer);
+  colorClickSuppressTimer = setTimeout(() => {
+    suppressColorClick = false;
+    colorClickSuppressTimer = 0;
+  }, 380);
+  if (!event) return;
+  const under = document.elementFromPoint(event.clientX, event.clientY);
+  if (under === dom.canvas) {
+    refreshStageRect();
+    const point = {
+      x: clamp(event.clientX - stageRect.left, 0, renderer.cssW),
+      y: clamp(event.clientY - stageRect.top, 0, renderer.cssH)
+    };
+    setEyedropperActive(false);
+    fillClosedRegionAt(point, drag.color);
+  } else if (under && dom.stage.contains(under)) {
+    toast('把颜色拖到画布上的封闭区域里再松手', 2000);
+  }
+}
+
+function onColorWellPointerDown(event) {
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  if (fillDrag || mode !== 'idle') return;
+  const drag = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    clientX: event.clientX,
+    clientY: event.clientY,
+    active: false,
+    color: settings.color
+  };
+  fillDrag = drag;
+  try {
+    dom.quickColorWell.setPointerCapture(event.pointerId);
+  } catch {
+    // Best effort.
+  }
+}
+
+function onColorWellPointerMove(event) {
+  if (!fillDrag || fillDrag.pointerId !== event.pointerId) return;
+  fillDrag.clientX = event.clientX;
+  fillDrag.clientY = event.clientY;
+  if (!fillDrag.active) {
+    if (Math.hypot(event.clientX - fillDrag.startX, event.clientY - fillDrag.startY) < 8) return;
+    fillDrag.active = true;
+    fillDrag.color = settings.color;
+    dom.quickColorWell.classList.add('dragging');
+    dom.fillGhostSwatch.style.background = fillDrag.color;
+    dom.fillGhost.classList.remove('hidden');
+    hideCursorRing();
+    hideHint();
+  }
+  updateFillGhost();
+  event.preventDefault();
+}
+
+function onColorWellPointerUp(event) {
+  if (!fillDrag || fillDrag.pointerId !== event.pointerId) return;
+  if (fillDrag.active) event.preventDefault();
+  endFillDrag(true, event);
+}
+
+function onColorWellPointerCancel(event) {
+  if (!fillDrag || fillDrag.pointerId !== event.pointerId) return;
+  endFillDrag(false);
+}
+
+function onQuickColorWellClick() {
+  if (suppressColorClick) return;
+  if (eyedropperActive) setEyedropperActive(false);
+  openInspector('color', { toggle: true });
+}
+
+/* ------------------------------------------------------------------ */
 /* Pointer input                                                       */
 /* ------------------------------------------------------------------ */
 
 function pressureForEvent(event) {
-  if (event.pointerType === 'pen' && settings.pressure) {
-    const raw = Number(event.pressure);
-    return clamp(Number.isFinite(raw) && raw > 0 ? raw : 0.3, 0.02, 1);
+  return chooseEventPressure(event, { enabled: settings.pressure, last: 0.3 });
+}
+
+function shapeKindLabel(kind) {
+  switch (kind) {
+    case 'line':
+      return '直线';
+    case 'arc':
+      return '弧线';
+    case 'ellipse':
+      return '圆 / 椭圆';
+    case 'triangle':
+      return '三角形';
+    case 'rectangle':
+      return '矩形';
+    case 'quad':
+      return '四边形';
+    case 'polyline':
+      return '折线';
+    default:
+      return '形状';
   }
-  return 0.5;
+}
+
+function clearShapeTimer(d = draw) {
+  if (d && d.shapeTimer) {
+    clearTimeout(d.shapeTimer);
+    d.shapeTimer = 0;
+  }
+}
+
+function scheduleShapeCheck(d) {
+  if (!d || draw !== d || d.objectErase || d.snapped || !settings.shapeRecognition) return;
+  clearShapeTimer(d);
+  const now = performance.now();
+  const elapsed = now - (d.lastMovementAt || now);
+  if (elapsed >= settings.shapeHoldMs) {
+    trySnapShape(d);
+    return;
+  }
+  d.shapeTimer = setTimeout(() => {
+    d.shapeTimer = 0;
+    if (draw !== d || mode !== 'draw' || !note || d.snapped) return;
+    const since = performance.now() - (d.lastMovementAt || 0);
+    if (since < settings.shapeHoldMs - 16) {
+      scheduleShapeCheck(d);
+      return;
+    }
+    trySnapShape(d);
+  }, Math.max(24, settings.shapeHoldMs - elapsed));
+}
+
+/**
+ * A real stroke move resets the hold timer. Tiny pencil jitter (<1.4 CSS px
+ * from the last anchor) is ignored so resting the Pencil still snaps.
+ */
+function markShapeMovement(d, point) {
+  if (!d || d.objectErase || d.snapped || !settings.shapeRecognition) return;
+  const now = performance.now();
+  if (!d.holdAnchor) {
+    d.holdAnchor = { x: point.x, y: point.y };
+    d.lastMovementAt = now;
+  } else if (Math.hypot(point.x - d.holdAnchor.x, point.y - d.holdAnchor.y) >= 1.4) {
+    d.holdAnchor = { x: point.x, y: point.y };
+    d.lastMovementAt = now;
+  }
+  if (!d.shapeTimer) scheduleShapeCheck(d);
+}
+
+function trySnapShape(d) {
+  if (!d || draw !== d || mode !== 'draw' || !note || d.snapped || d.objectErase || !settings.shapeRecognition) return;
+  const result = recognizeShape(d.stroke.points, { zoom: camera.zoom });
+  if (!result || !result.points || result.points.length < 2) return;
+  let sum = 0;
+  let count = 0;
+  for (let i = 2; i < d.stroke.points.length; i += 3) {
+    sum += d.stroke.points[i];
+    count += 1;
+  }
+  const average = count ? sum / count : 0.65;
+  const pressure = clamp(Math.max(average, 0.42), 0.35, 0.95);
+  const base = [];
+  for (const point of result.points) base.push(point.x, point.y, pressure);
+  if (base.length < 6) return;
+  const shapeBrush = {
+    ...(d.brush || brushSnapshot(d.stroke.tool, activeBrushSpec())),
+    tip: 'round',
+    taperStart: 0,
+    taperEnd: 0
+  };
+  d.brush = shapeBrush;
+  d.stroke.brush = { ...shapeBrush };
+  d.stroke.crisp = true;
+  d.stroke.points = base.slice();
+  d.snapped = {
+    kind: result.kind,
+    base,
+    pivot: shapePivot(result),
+    pointer0: { x: d.lastX, y: d.lastY },
+    adjusting: false
+  };
+  d.lastP = pressure;
+  clearShapeTimer(d);
+  requestFrame();
+}
+
+function adjustSnappedShape(d, event) {
+  if (!d || !d.snapped) return false;
+  const point = localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  const snap = d.snapped;
+  const v0x = snap.pointer0.x - snap.pivot.x;
+  const v0y = snap.pointer0.y - snap.pivot.y;
+  const vx = world.x - snap.pivot.x;
+  const vy = world.y - snap.pivot.y;
+  const len0 = Math.hypot(v0x, v0y);
+  if (len0 < 1e-6) return false;
+  if (!snap.adjusting) {
+    if (Math.hypot(world.x - snap.pointer0.x, world.y - snap.pointer0.y) * camera.zoom < 4) return false;
+    snap.adjusting = true;
+  }
+  const factor = clamp(Math.hypot(vx, vy) / len0, 0.06, 20);
+  const rotation = Math.atan2(vy, vx) - Math.atan2(v0y, v0x);
+  const cos = Math.cos(rotation);
+  const sin = Math.sin(rotation);
+  const next = [];
+  for (let i = 0; i + 2 < snap.base.length; i += 3) {
+    const dx = snap.base[i] - snap.pivot.x;
+    const dy = snap.base[i + 1] - snap.pivot.y;
+    next.push(
+      snap.pivot.x + (dx * cos - dy * sin) * factor,
+      snap.pivot.y + (dx * sin + dy * cos) * factor,
+      snap.base[i + 2]
+    );
+  }
+  d.stroke.points = next;
+  d.lastX = world.x;
+  d.lastY = world.y;
+  d.lastClientX = point.x;
+  d.lastClientY = point.y;
+  return true;
 }
 
 function startDrawFromEvent(event) {
@@ -1674,11 +2618,16 @@ function startDrawFromEvent(event) {
     return;
   }
   const tool = settings.activeTool;
-  const spec = toolOf(tool);
+  const spec = activeBrushSpec();
+  if (spec.objectEraser) {
+    startObjectEraseFromEvent(event, layer);
+    return;
+  }
   const toolSettings = activeToolSettings();
   const point = localPointFromEvent(event);
   const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
   const pressure = pressureForEvent(event);
+  const brush = brushSnapshot(tool, spec);
   const stroke = {
     id: makeId('stroke'),
     tool,
@@ -1686,18 +2635,26 @@ function startDrawFromEvent(event) {
     size: toolSettings.size,
     opacity: toolSettings.opacity,
     smoothing: toolSettings.smoothing,
+    brush,
     points: [world.x, world.y, pressure]
   };
   const useBackdrop =
-    !spec.erase &&
+    spec.erase !== true &&
     layer.opacity >= 0.999 &&
-    !layer.strokes.some((item) => toolOf(item.tool).erase);
+    !layerHasInlineEraser(layer);
+  const now = performance.now();
   draw = {
     pointerId: event.pointerId,
     pointerType: event.pointerType || 'mouse',
     stroke,
+    brush,
     layerId: layer.id,
     useBackdrop,
+    objectErase: false,
+    snapped: null,
+    shapeTimer: 0,
+    holdAnchor: { x: point.x, y: point.y },
+    lastMovementAt: now,
     lastX: world.x,
     lastY: world.y,
     lastP: pressure,
@@ -1705,9 +2662,10 @@ function startDrawFromEvent(event) {
     lastClientY: point.y
   };
   mode = 'draw';
-  renderer.captureBackdrop();
+  if (useBackdrop) renderer.captureBackdrop();
   hideCursorRing();
   hideHint();
+  scheduleShapeCheck(draw);
   requestFrame();
 }
 
@@ -1720,7 +2678,9 @@ function appendDrawEvent(d, event, pressureOverride = null, minDistance = 0.6) {
   const distance = Math.hypot(point.x - d.lastClientX, point.y - d.lastClientY);
   if (distance < minDistance) return;
   const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
-  const rawPressure = pressureOverride === null ? pressureForEvent(event) : pressureOverride;
+  const rawPressure = pressureOverride === null
+    ? chooseEventPressure(event, { enabled: settings.pressure, last: d.lastP })
+    : clamp(pressureOverride, 0.02, 1);
   const pressure = d.lastP + (rawPressure - d.lastP) * 0.65;
   d.stroke.points.push(world.x, world.y, pressure);
   d.lastX = world.x;
@@ -1728,21 +2688,30 @@ function appendDrawEvent(d, event, pressureOverride = null, minDistance = 0.6) {
   d.lastP = pressure;
   d.lastClientX = point.x;
   d.lastClientY = point.y;
+  markShapeMovement(d, point);
 }
 
 function finishDraw(commit = true, finalEvent = null, options = {}) {
   if (!draw) return;
   const d = draw;
+  if (d.objectErase) {
+    finishObjectErase(d, commit, options);
+    return;
+  }
+  clearShapeTimer(d);
   cancelFrame();
-  if (finalEvent) appendDrawEvent(d, finalEvent, d.lastP, 0.25);
+  if (finalEvent && !d.snapped) appendDrawEvent(d, finalEvent, null, 0.25);
   if (commit) {
     renderLiveFrame(d);
     const layer = getLayer(note, d.layerId) || null;
     if (layer) {
       layer.strokes.push(d.stroke);
       note.updatedAt = Date.now();
+      const label = d.snapped
+        ? `形状吸附：${shapeKindLabel(d.snapped.kind)}`
+        : toolSpecForId(d.stroke.tool).name;
       pushHistory({
-        label: toolOf(d.stroke.tool).name,
+        label,
         undo: () => {
           const index = layer.strokes.lastIndexOf(d.stroke);
           if (index >= 0) layer.strokes.splice(index, 1);
@@ -1763,8 +2732,129 @@ function finishDraw(commit = true, finalEvent = null, options = {}) {
     mode = 'idle';
     if (!options.keepPointer && activePointers.has(d.pointerId)) activePointers.delete(d.pointerId);
     if (d.pointerType === 'pen') activePenId = null;
+    displayDirty = true;
     renderFull();
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Whole-stroke eraser                                                 */
+/* ------------------------------------------------------------------ */
+
+function removeStrokesHitting(layer, drawRef, x, y) {
+  if (!layer || !layer.strokes.length) return false;
+  let removedAny = false;
+  for (let i = layer.strokes.length - 1; i >= 0; i--) {
+    const stroke = layer.strokes[i];
+    if (!hitTestStroke(stroke, x, y, drawRef.eraseRadius)) continue;
+    layer.strokes.splice(i, 1);
+    drawRef.removed.push({ stroke, index: i });
+    removedAny = true;
+  }
+  return removedAny;
+}
+
+function eraseAtWorld(drawRef, world) {
+  const layer = getLayer(note, drawRef.layerId);
+  if (!layer) return false;
+  return removeStrokesHitting(layer, drawRef, world.x, world.y);
+}
+
+function startObjectEraseFromEvent(event, layer) {
+  const toolSettings = activeToolSettings();
+  const point = localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  const eraseRadius = Math.max(1.5, toolSettings.size / 2);
+  const now = performance.now();
+  draw = {
+    pointerId: event.pointerId,
+    pointerType: event.pointerType || 'mouse',
+    objectErase: true,
+    layerId: layer.id,
+    useBackdrop: false,
+    stroke: null,
+    brush: null,
+    snapped: null,
+    shapeTimer: 0,
+    holdAnchor: null,
+    lastMovementAt: now,
+    eraseRadius,
+    removed: [],
+    lastWorld: { x: world.x, y: world.y },
+    lastX: world.x,
+    lastY: world.y,
+    lastP: 0.5,
+    lastClientX: point.x,
+    lastClientY: point.y
+  };
+  mode = 'draw';
+  hideCursorRing();
+  hideHint();
+  if (eraseAtWorld(draw, world)) {
+    displayDirty = true;
+    requestFrame();
+  }
+}
+
+function moveObjectErase(d, event) {
+  const point = localPointFromEvent(event);
+  const world = screenToWorld(camera, point.x, point.y, renderer.cssW, renderer.cssH);
+  const dx = world.x - d.lastWorld.x;
+  const dy = world.y - d.lastWorld.y;
+  const distance = Math.hypot(dx, dy);
+  if (distance * camera.zoom < 0.5) return false;
+  const step = Math.max(d.eraseRadius * 0.45, 2 / camera.zoom);
+  const samples = Math.max(1, Math.min(96, Math.ceil(distance / step)));
+  let changed = false;
+  for (let i = 1; i <= samples; i++) {
+    const px = d.lastWorld.x + (dx * i) / samples;
+    const py = d.lastWorld.y + (dy * i) / samples;
+    if (eraseAtWorld(d, { x: px, y: py })) changed = true;
+  }
+  d.lastWorld = { x: world.x, y: world.y };
+  d.lastX = world.x;
+  d.lastY = world.y;
+  d.lastClientX = point.x;
+  d.lastClientY = point.y;
+  return changed;
+}
+
+function finishObjectErase(d, commit, options = {}) {
+  cancelFrame();
+  const entries = d.removed.slice();
+  const layerId = d.layerId;
+  const restore = () => {
+    const layer = getLayer(note, layerId);
+    if (!layer) return;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      const at = Math.max(0, Math.min(entry.index, layer.strokes.length));
+      layer.strokes.splice(at, 0, entry.stroke);
+    }
+  };
+  const removeAgain = () => {
+    const layer = getLayer(note, layerId);
+    if (!layer) return;
+    for (const entry of entries) {
+      const at = layer.strokes.indexOf(entry.stroke);
+      if (at >= 0) layer.strokes.splice(at, 1);
+    }
+  };
+  if (!commit) {
+    restore();
+  } else if (entries.length) {
+    note.updatedAt = Date.now();
+    pushHistory({ label: '整笔橡皮', undo: restore, redo: removeAgain });
+    scheduleSave();
+    updateLayerUI();
+  }
+  draw = null;
+  mode = 'idle';
+  if (!options.keepPointer && activePointers.has(d.pointerId)) activePointers.delete(d.pointerId);
+  if (d.pointerType === 'pen') activePenId = null;
+  updateHistoryButtons();
+  displayDirty = true;
+  renderFull();
 }
 
 function setPanBase() {
@@ -1887,6 +2977,19 @@ function onCanvasPointerDown(event) {
   refreshStageRect();
   const point = localPointFromEvent(event);
 
+  if (eyedropperActive && note) {
+    const secondaryMouse = event.pointerType === 'mouse' && event.button !== 0;
+    if (!secondaryMouse) {
+      if (mode !== 'idle') {
+        setEyedropperActive(false);
+      } else {
+        event.preventDefault();
+        sampleEyedropperAt(point);
+        return;
+      }
+    }
+  }
+
   if (event.pointerType === 'pen') {
     if (mode === 'nav') finishNavigation();
     if (mode !== 'idle') {
@@ -1958,15 +3061,31 @@ function onCanvasPointerDown(event) {
 function onCanvasPointerMove(event) {
   if (!note) return;
   if (mode === 'draw' && draw && event.pointerId === draw.pointerId) {
+    if (draw.objectErase) {
+      if (moveObjectErase(draw, event)) {
+        displayDirty = true;
+        requestFrame();
+      }
+      event.preventDefault();
+      return;
+    }
+    if (draw.snapped) {
+      if (adjustSnappedShape(draw, event)) requestFrame();
+      event.preventDefault();
+      return;
+    }
     const coalesced = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
     const events = coalesced && coalesced.length ? coalesced : [event];
+    const mainPressure = penPressureOrNull(event);
     let last = null;
     for (const item of events) {
-      appendDrawEvent(draw, item, null, 0.6);
+      const own = penPressureOrNull(item);
+      const pressure = own !== null ? own : mainPressure;
+      appendDrawEvent(draw, item, pressure, 0.6);
       last = item;
     }
     if (!last || last.clientX !== event.clientX || last.clientY !== event.clientY) {
-      appendDrawEvent(draw, event, null, 0.6);
+      appendDrawEvent(draw, event, mainPressure, 0.6);
     }
     requestFrame();
     event.preventDefault();
@@ -1989,6 +3108,10 @@ function onCanvasPointerMove(event) {
 }
 
 function onWindowPointerEnd(event, isCancel = false) {
+  if (fillDrag && fillDrag.pointerId === event.pointerId) {
+    endFillDrag(!isCancel, event);
+    return;
+  }
   if (mode === 'draw' && draw && event.pointerId === draw.pointerId) {
     finishDraw(true, isCancel ? null : event);
     return;
@@ -2106,7 +3229,7 @@ function downloadShortcut() {
   if (!note) return;
   flushSave();
   saveSettingsNow();
-  toast('笔记已保存在本机 · 导出备份请用右上角「导出」');
+  toast('笔记已保存在本机 · 导出备份在「设置 → 导出与备份」');
 }
 
 function onKeyDown(event) {
@@ -2114,6 +3237,13 @@ function onKeyDown(event) {
     if (event.key === 'Escape') {
       event.preventDefault();
       closeModal(modalState ? modalState.cancelValue : null);
+    }
+    return;
+  }
+  if (!dom.brushEditorOverlay.classList.contains('hidden')) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (!dom.brushEditorOverlay.classList.contains('is-closing')) closeBrushEditorOverlay();
     }
     return;
   }
@@ -2132,7 +3262,10 @@ function onKeyDown(event) {
     return;
   }
   if (event.key === 'Escape') {
-    if (dom.inspector.classList.contains('open')) {
+    if (eyedropperActive) {
+      setEyedropperActive(false);
+      event.preventDefault();
+    } else if (dom.inspector.classList.contains('open')) {
       closeInspector();
       event.preventDefault();
     } else if (hintVisible) {
@@ -2177,7 +3310,8 @@ function onKeyDown(event) {
   else if (key === 'p') selectTool('pencil');
   else if (key === 'm') selectTool('marker');
   else if (key === 'h') selectTool('highlighter');
-  else if (key === 'e') selectTool('eraser');
+  else if (key === 'e') selectTool(event.shiftKey ? 'objectEraser' : 'eraser');
+  else if (key === 'i') toggleEyedropper();
   else if (key === 'f') fitContent();
   else if (key === '[') adjustBrushSize(-1);
   else if (key === ']') adjustBrushSize(1);
@@ -2307,6 +3441,9 @@ function installDebugApi() {
     get mode() {
       return mode;
     },
+    get draw() {
+      return draw;
+    },
     get history() {
       return history;
     },
@@ -2323,7 +3460,14 @@ function installDebugApi() {
       return flushSave();
     },
     undo: undoAction,
-    redo: redoAction
+    redo: redoAction,
+    fillAt(screenX, screenY, color) {
+      return fillClosedRegionAt({ x: screenX, y: screenY }, color || settings.color);
+    },
+    renderInkMask,
+    floodFillRegion,
+    buildFillPatchRGBA,
+    recognizeShape
   };
 }
 
@@ -2336,9 +3480,6 @@ function bindEvents() {
   dom.btnUndo.addEventListener('click', undoAction);
   dom.btnRedo.addEventListener('click', redoAction);
   dom.btnExport.addEventListener('click', openExportOverlay);
-  dom.btnMobilePanel.addEventListener('click', () => {
-    openInspector(activeTab, { toggle: true });
-  });
 
   for (const button of $$('[data-open-tab]')) {
     button.addEventListener('click', () => {
@@ -2346,10 +3487,12 @@ function bindEvents() {
     });
   }
 
-  for (const button of dom.toolButtons) {
-    button.addEventListener('click', () => selectTool(button.dataset.tool));
-  }
-  dom.colorBtn.addEventListener('click', () => openInspector('color', { toggle: true }));
+  dom.quickColorWell.addEventListener('pointerdown', onColorWellPointerDown);
+  dom.quickColorWell.addEventListener('pointermove', onColorWellPointerMove);
+  dom.quickColorWell.addEventListener('pointerup', onColorWellPointerUp);
+  dom.quickColorWell.addEventListener('pointercancel', onColorWellPointerCancel);
+  dom.quickColorWell.addEventListener('click', onQuickColorWellClick);
+  dom.quickEyedropper.addEventListener('click', toggleEyedropper);
 
   dom.noteTitle.addEventListener('input', () => {
     if (!note) return;
@@ -2404,6 +3547,72 @@ function bindEvents() {
     updateBrushUI();
     scheduleSettingsSave();
   });
+  dom.quickSize.addEventListener('input', () => {
+    activeToolSettings().size = clamp(Math.round(Number(dom.quickSize.value)), 1, 120);
+    updateBrushUI();
+    scheduleSettingsSave();
+  });
+  dom.quickOpacity.addEventListener('input', () => {
+    activeToolSettings().opacity = clamp(Number(dom.quickOpacity.value) / 100, 0.02, 1);
+    updateBrushUI();
+    scheduleSettingsSave();
+  });
+
+  dom.btnDupBrush.addEventListener('click', createCustomBrushFromActive);
+  dom.btnEditBrush.addEventListener('click', () => {
+    if (isCustomBrushId(settings.activeTool)) openBrushEditor(settings.activeTool);
+  });
+  dom.btnDeleteBrush.addEventListener('click', deleteActiveCustomBrush);
+
+  dom.brushEditName.addEventListener('input', () => {
+    syncBrushEditorDraft();
+    updateBrushEditorPreview();
+  });
+  dom.brushEditName.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      saveBrushEditor();
+    }
+  });
+  for (const input of [
+    dom.brushEditMinWidth,
+    dom.brushEditCurve,
+    dom.brushEditGrain,
+    dom.brushEditTaperStart,
+    dom.brushEditTaperEnd
+  ]) {
+    input.addEventListener('input', () => {
+      syncBrushEditorDraft();
+      updateBrushEditorPreview();
+    });
+  }
+  dom.brushEditBlend.addEventListener('change', () => {
+    syncBrushEditorDraft();
+    updateBrushEditorPreview();
+  });
+  for (const button of $$('button[data-tip]', dom.brushEditTip)) {
+    button.addEventListener('click', () => {
+      if (!brushEditDraft) return;
+      syncBrushEditorDraft();
+      brushEditDraft.tip = button.dataset.tip === 'flat' ? 'flat' : 'round';
+      for (const other of $$('button[data-tip]', dom.brushEditTip)) {
+        other.classList.toggle('active', other === button);
+      }
+      updateBrushEditorPreview();
+    });
+  }
+  dom.btnCloseBrushEditor.addEventListener('click', () => {
+    if (!dom.brushEditorOverlay.classList.contains('is-closing')) closeBrushEditorOverlay();
+  });
+  dom.brushEditCancel.addEventListener('click', () => {
+    if (!dom.brushEditorOverlay.classList.contains('is-closing')) closeBrushEditorOverlay();
+  });
+  dom.brushEditSave.addEventListener('click', saveBrushEditor);
+  dom.brushEditorOverlay.addEventListener('pointerdown', (event) => {
+    if (event.target === dom.brushEditorOverlay && !dom.brushEditorOverlay.classList.contains('is-closing')) {
+      closeBrushEditorOverlay();
+    }
+  });
 
   dom.colorPicker.addEventListener('input', () => {
     applyColor(dom.colorPicker.value, { recent: false });
@@ -2411,6 +3620,14 @@ function bindEvents() {
   dom.colorPicker.addEventListener('change', () => {
     applyColor(dom.colorPicker.value, { recent: true });
   });
+  const applyRgbSliders = (recent) => {
+    const hex = rgbToHex(Number(dom.rgbR.value), Number(dom.rgbG.value), Number(dom.rgbB.value));
+    applyColor(hex, { recent });
+  };
+  for (const input of [dom.rgbR, dom.rgbG, dom.rgbB]) {
+    input.addEventListener('input', () => applyRgbSliders(false));
+    input.addEventListener('change', () => applyRgbSliders(true));
+  }
 
   dom.layerOpacity.addEventListener('input', () => {
     if (!note) return;
@@ -2445,6 +3662,32 @@ function bindEvents() {
     scheduleSettingsSave();
     toast(settings.pressure ? 'Apple Pencil 压感已开启' : '压感已关闭 · 新笔迹使用固定粗细');
   });
+  dom.switchShapeRecognition.addEventListener('click', () => {
+    settings.shapeRecognition = !settings.shapeRecognition;
+    if (!settings.shapeRecognition && draw) clearShapeTimer(draw);
+    updateSettingsUI();
+    scheduleSettingsSave();
+    toast(
+      settings.shapeRecognition
+        ? `QuickShape 已开启 · 画完停住约 ${(settings.shapeHoldMs / 1000).toFixed(2)} 秒自动吸附`
+        : 'QuickShape 已关闭 · 保持普通手绘'
+    );
+  });
+  dom.shapeHold.addEventListener('input', () => {
+    settings.shapeHoldMs = clamp(Math.round(Number(dom.shapeHold.value) / 20) * 20, 300, 900);
+    updateSettingsUI();
+    scheduleSettingsSave();
+  });
+  dom.switchFillReferenceAll.addEventListener('click', () => {
+    settings.fillReferenceAll = !settings.fillReferenceAll;
+    updateSettingsUI();
+    scheduleSettingsSave();
+    toast(
+      settings.fillReferenceAll
+        ? '填充边界：参考全部可见图层（颜色仍填到当前图层）'
+        : '填充边界：只参考当前图层'
+    );
+  });
   dom.btnClearAll.addEventListener('click', clearAllData);
 
   dom.dismissHint.addEventListener('click', hideHint);
@@ -2458,10 +3701,10 @@ function bindEvents() {
     handleImportFile(file);
   });
 
-  dom.exportViewPng.addEventListener('click', exportCurrentViewPng);
-  dom.exportAllPng.addEventListener('click', exportAllContentPng);
-  dom.exportBackup.addEventListener('click', exportBackupFile);
-  dom.closeExport.addEventListener('click', closeExportOverlay);
+  dom.exportViewPng.addEventListener('click', () => exportCurrentViewPng(dom.exportViewPng));
+  dom.exportAllPng.addEventListener('click', () => exportAllContentPng(dom.exportAllPng));
+  dom.exportBackup.addEventListener('click', () => exportBackupFile(dom.exportBackup));
+  dom.closeExport.addEventListener('click', () => closeExportOverlay());
   dom.exportOverlay.addEventListener('pointerdown', (event) => {
     if (event.target === dom.exportOverlay) closeExportOverlay();
   });
@@ -2513,6 +3756,7 @@ function bindEvents() {
   window.addEventListener('blur', () => {
     spaceDown = false;
     hideCursorRing();
+    if (fillDrag) endFillDrag(false);
   });
 
   for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
@@ -2542,13 +3786,20 @@ async function init() {
   bindEvents();
   buildPalette();
   buildPaperOptions();
+  colorWheel = new ColorWheel({
+    ringCanvas: dom.colorRing,
+    squareCanvas: dom.colorSquare,
+    onChange: (hex, meta) => applyColor(hex, { recent: !!(meta && meta.final) })
+  });
   await loadData();
+  buildBrushBar();
   installDebugApi();
   applyResizeNow();
   updateAllNotebookUI();
   if (!note.preview) capturePreview();
   displayDirty = true;
   renderFull();
+  requestFillPreload(note);
   updateSaveState(persistenceOk ? 'saved' : 'offline');
   if (!settings.seenHint) showHint();
   registerServiceWorker();

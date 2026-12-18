@@ -1,4 +1,4 @@
-import { TOOL_ORDER, strokeRadius } from './brushes.js';
+import { brushSpecOf, radiusFromSpec } from './brushes.js';
 
 export const MIN_ZOOM = 0.02;
 export const MAX_ZOOM = 8;
@@ -121,26 +121,156 @@ export function boundsIntersect(a, b) {
   return !!a && !!b && a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
 }
 
+/** World-space rectangle currently visible in a viewport, as [x0,y0,x1,y1]. */
+export function viewWorldRect(camera, cssW, cssH) {
+  const halfW = cssW / (2 * camera.zoom);
+  const halfH = cssH / (2 * camera.zoom);
+  return [camera.x - halfW, camera.y - halfH, camera.x + halfW, camera.y + halfH];
+}
+
+export function intersectRect(a, b) {
+  if (!a || !b) return null;
+  const x0 = Math.max(a[0], b[0]);
+  const y0 = Math.max(a[1], b[1]);
+  const x1 = Math.min(a[2], b[2]);
+  const y1 = Math.min(a[3], b[3]);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return [x0, y0, x1, y1];
+}
+
+/** Subtract `hole` from `outer`; returns up to four disjoint strips. */
+export function subtractRect(outer, hole) {
+  if (!outer) return [];
+  const cut = intersectRect(outer, hole);
+  if (!cut) return [outer.slice()];
+  const parts = [];
+  if (cut[0] > outer[0]) parts.push([outer[0], outer[1], cut[0], outer[3]]);
+  if (cut[2] < outer[2]) parts.push([cut[2], outer[1], outer[2], outer[3]]);
+  if (cut[1] > outer[1]) parts.push([cut[0], outer[1], cut[2], cut[1]]);
+  if (cut[3] < outer[3]) parts.push([cut[0], cut[3], cut[2], outer[3]]);
+  return parts;
+}
+
 /* ------------------------------------------------------------------ */
 /* Stroke geometry                                                     */
 /* ------------------------------------------------------------------ */
 
+function signedArea(coords) {
+  let sum = 0;
+  for (let i = 0; i + 1 < coords.length; i += 2) {
+    const j = (i + 2) % coords.length;
+    sum += coords[i] * coords[j + 1] - coords[j] * coords[i + 1];
+  }
+  return sum / 2;
+}
+
+function applyTaper(center, spec, size) {
+  const startFactor = clamp(Number(spec.taperStart) || 0, 0, 1);
+  const endFactor = clamp(Number(spec.taperEnd) || 0, 0, 1);
+  if (startFactor <= 0 && endFactor <= 0) return;
+  const n = center.length;
+  if (n < 2) return;
+  const distance = new Array(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    distance[i] = distance[i - 1] + Math.hypot(center[i].x - center[i - 1].x, center[i].y - center[i - 1].y);
+  }
+  const total = distance[n - 1];
+  if (total <= 1e-6) return;
+  const startLen = Math.min(total * 0.45, startFactor * size * 8);
+  const endLen = Math.min(total * 0.45, endFactor * size * 8);
+  const smooth = (t) => {
+    const x = clamp(t, 0, 1);
+    return x * x * (3 - 2 * x);
+  };
+  for (let i = 0; i < n; i++) {
+    let f = 1;
+    if (startLen > 0) f = Math.min(f, 0.16 + 0.84 * smooth(distance[i] / startLen));
+    if (endLen > 0) f = Math.min(f, 0.16 + 0.84 * smooth((total - distance[i]) / endLen));
+    center[i].r = Math.max(0.25, center[i].r * f);
+  }
+}
+
+function boundsOfCenter(center) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxRadius = 0;
+  for (const c of center) {
+    if (c.r > maxRadius) maxRadius = c.r;
+    if (c.x < minX) minX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y > maxY) maxY = c.y;
+  }
+  return {
+    bounds: [minX - maxRadius - 1, minY - maxRadius - 1, maxX + maxRadius + 1, maxY + maxRadius + 1],
+    maxRadius
+  };
+}
+
+/**
+ * Exact union of circles and the external-tangent hulls between neighbouring
+ * circles. Every subpath has clockwise winding, so the nonzero fill can never
+ * cancel at tight corners. Used for crisp snapped shapes.
+ */
+function buildUnionGeometry(center) {
+  const circles = [];
+  const quads = [];
+  for (const c of center) circles.push([c.x, c.y, c.r]);
+  for (let i = 0; i < center.length - 1; i++) {
+    const a = center[i];
+    const b = center[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const L = Math.hypot(dx, dy);
+    if (L < 1e-9) continue;
+    if (L <= Math.abs(a.r - b.r) + 1e-6) continue;
+    const q = clamp((a.r - b.r) / L, -1, 1);
+    const h = Math.sqrt(Math.max(0, 1 - q * q));
+    const ux = dx / L;
+    const uy = dy / L;
+    const px = -uy;
+    const py = ux;
+    const n1x = q * ux + h * px;
+    const n1y = q * uy + h * py;
+    const n2x = q * ux - h * px;
+    const n2y = q * uy - h * py;
+    const ax1 = a.x + n1x * a.r;
+    const ay1 = a.y + n1y * a.r;
+    const bx1 = b.x + n1x * b.r;
+    const by1 = b.y + n1y * b.r;
+    const ax2 = a.x + n2x * a.r;
+    const ay2 = a.y + n2y * a.r;
+    const bx2 = b.x + n2x * b.r;
+    const by2 = b.y + n2y * b.r;
+    let quad = [ax1, ay1, bx1, by1, bx2, by2, ax2, ay2];
+    if (signedArea(quad) < 0) quad = [ax1, ay1, ax2, ay2, bx2, by2, bx1, by1];
+    quads.push(quad);
+  }
+  const { bounds, maxRadius } = boundsOfCenter(center);
+  return { kind: 'union', circles, quads, bounds, maxRadius };
+}
+
 /**
  * Build a filled, variable-width outline for a stroke.
  *
- * The returned `coords` array is a closed polygon [x,y,x,y,...]. Pressure is
- * interpolated along a Catmull-Rom curve, then offsets are applied on both
- * sides of the centreline, with round caps sampled at both ends.
+ * Smooth freehand: pressure is interpolated along a Catmull-Rom curve and two
+ * offset boundaries form the outline. Round join/cap circles are included as
+ * same-winding subpaths so a self-intersecting bend can never punch a hole.
+ * Crisp shapes: the raw vertices are joined by a union of circles and convex
+ * tangent hulls, giving straight segments and solid round corners.
  *
  * @param {number[]} points flat [x,y,pressure,...] in world units
- * @param {{tool?: string, size?: number, smoothing?: number}} options
- * @returns {{kind: 'dot'|'poly', x?: number, y?: number, r?: number, coords?: number[], bounds: number[], maxRadius: number}|null}
+ * @param {{tool?: string, brush?: object, size?: number, smoothing?: number, crisp?: boolean}} options
+ * @returns {{kind: 'dot'|'poly'|'union', bounds: number[], maxRadius: number}|null}
  */
 export function buildStrokeGeometry(points, options = {}) {
   if (!Array.isArray(points) || points.length < 3) return null;
-  const toolId = TOOL_ORDER.includes(options.tool) ? options.tool : 'pen';
+  const spec = brushSpecOf(options.tool, options.brush);
   const size = Number.isFinite(options.size) && options.size > 0 ? options.size : 4;
   const smoothing = clamp(Number.isFinite(options.smoothing) ? options.smoothing : 0.3, 0, 1);
+  const crisp = options.crisp === true;
 
   /* Read and de-duplicate the input. */
   const raw = [];
@@ -159,7 +289,7 @@ export function buildStrokeGeometry(points, options = {}) {
   if (!raw.length) return null;
 
   if (raw.length === 1) {
-    const r = strokeRadius(toolId, size, raw[0].p);
+    const r = radiusFromSpec(spec, size, raw[0].p);
     return {
       kind: 'dot',
       x: raw[0].x,
@@ -168,6 +298,17 @@ export function buildStrokeGeometry(points, options = {}) {
       bounds: [raw[0].x - r - 1, raw[0].y - r - 1, raw[0].x + r + 1, raw[0].y + r + 1],
       maxRadius: r
     };
+  }
+
+  if (crisp) {
+    const center = raw.map((pt) => ({
+      x: pt.x,
+      y: pt.y,
+      p: pt.p,
+      r: radiusFromSpec(spec, size, pt.p)
+    }));
+    applyTaper(center, spec, size);
+    return buildUnionGeometry(center);
   }
 
   /* Interior Laplacian smoothing for the "stabilizer" slider. */
@@ -193,7 +334,7 @@ export function buildStrokeGeometry(points, options = {}) {
   const step = Math.max(baseStep, totalLength / 6000);
   const center = [];
   const appendCenter = (x, y, p) => {
-    const r = strokeRadius(toolId, size, p);
+    const r = radiusFromSpec(spec, size, p);
     center.push({ x, y, p, r });
   };
 
@@ -228,6 +369,7 @@ export function buildStrokeGeometry(points, options = {}) {
 
   const n = center.length;
   if (n < 2) return null;
+  applyTaper(center, spec, size);
 
   /* Offsets along the local normal on both sides. */
   const left = new Array(n);
@@ -281,38 +423,39 @@ export function buildStrokeGeometry(points, options = {}) {
   };
   for (let i = 0; i < n; i++) push(left[i][0], left[i][1]);
 
-  /* Round cap at the end. */
+  const flatTip = spec.tip === 'flat';
   const capSegments = 6;
-  for (let k = 1; k < capSegments; k++) {
-    const angle = endAngle + Math.PI / 2 - (Math.PI * k) / capSegments;
-    push(center[n - 1].x + Math.cos(angle) * center[n - 1].r, center[n - 1].y + Math.sin(angle) * center[n - 1].r);
+  if (!flatTip) {
+    /* Round cap at the end. */
+    for (let k = 1; k < capSegments; k++) {
+      const angle = endAngle + Math.PI / 2 - (Math.PI * k) / capSegments;
+      push(center[n - 1].x + Math.cos(angle) * center[n - 1].r, center[n - 1].y + Math.sin(angle) * center[n - 1].r);
+    }
   }
   for (let i = n - 1; i >= 0; i--) push(right[i][0], right[i][1]);
 
-  /* Round cap at the start. */
-  for (let k = 1; k < capSegments; k++) {
-    const angle = startAngle - Math.PI / 2 - (Math.PI * k) / capSegments;
-    push(center[0].x + Math.cos(angle) * center[0].r, center[0].y + Math.sin(angle) * center[0].r);
+  if (!flatTip) {
+    /* Round cap at the start. */
+    for (let k = 1; k < capSegments; k++) {
+      const angle = startAngle - Math.PI / 2 - (Math.PI * k) / capSegments;
+      push(center[0].x + Math.cos(angle) * center[0].r, center[0].y + Math.sin(angle) * center[0].r);
+    }
   }
 
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let maxRadius = 0;
+  const { bounds, maxRadius } = boundsOfCenter(center);
+  const clockwise = signedArea(coords) > 0;
+  const circles = [];
   for (let i = 0; i < n; i++) {
-    const c = center[i];
-    if (c.r > maxRadius) maxRadius = c.r;
-    if (c.x < minX) minX = c.x;
-    if (c.y < minY) minY = c.y;
-    if (c.x > maxX) maxX = c.x;
-    if (c.y > maxY) maxY = c.y;
+    if (flatTip && (i === 0 || i === n - 1)) continue;
+    circles.push([center[i].x, center[i].y, center[i].r]);
   }
 
   return {
     kind: 'poly',
     coords,
-    bounds: [minX - maxRadius - 1, minY - maxRadius - 1, maxX + maxRadius + 1, maxY + maxRadius + 1],
+    circles,
+    clockwise,
+    bounds,
     maxRadius
   };
 }

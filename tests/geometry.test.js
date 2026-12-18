@@ -4,11 +4,14 @@ import {
   buildStrokeGeometry,
   clampZoom,
   fitCameraToBounds,
+  intersectRect,
   MAX_ZOOM,
   MIN_ZOOM,
   panByScreen,
   screenToWorld,
+  subtractRect,
   strokePointBounds,
+  viewWorldRect,
   worldToScreen,
   zoomAroundScreen
 } from '../src/geometry.js';
@@ -101,4 +104,46 @@ test('fitCameraToBounds centres content and respects padding and maxZoom', () =>
   const capped = fitCameraToBounds([-100, -50, 100, 50], 1000, 800, 64, 1.25);
   assert.equal(capped.zoom, 1.25);
   assert.deepEqual(fitCameraToBounds(null, 1000, 800), { x: 0, y: 0, zoom: 1 });
+});
+
+test('view rectangles and uncovered strips cover the new viewport', () => {
+  const cam = { x: 100, y: 50, zoom: 2 };
+  assert.deepEqual(viewWorldRect(cam, 400, 200), [0, 0, 200, 100]);
+  assert.deepEqual(intersectRect([0, 0, 10, 10], [5, 5, 20, 20]), [5, 5, 10, 10]);
+  assert.equal(intersectRect([0, 0, 10, 10], [20, 20, 30, 30]), null);
+  const strips = subtractRect([0, 0, 100, 100], [20, 20, 80, 80]);
+  assert.equal(strips.length, 4);
+  const area = strips.reduce((sum, r) => sum + (r[2] - r[0]) * (r[3] - r[1]), 0);
+  assert.equal(area, 100 * 100 - 60 * 60);
+  assert.deepEqual(subtractRect([0, 0, 10, 10], [0, 0, 10, 10]), []);
+  assert.deepEqual(subtractRect([0, 0, 10, 10], null), [[0, 0, 10, 10]]);
+});
+
+test('crisp shapes use hole-free circle and hull unions', () => {
+  const geometry = buildStrokeGeometry(
+    [20, 20, 0.7, 120, 20, 0.7, 120, 90, 0.7, 20, 90, 0.7, 20, 20, 0.7],
+    { tool: 'pen', size: 8, crisp: true }
+  );
+  assert.equal(geometry.kind, 'union');
+  assert.equal(geometry.circles.length, 5);
+  assert.ok(geometry.quads.length >= 4);
+  for (const quad of geometry.quads) {
+    // Every quad must be consistently wound (positive area in screen coords).
+    const area = (quad[0] * quad[3] - quad[2] * quad[1]) + (quad[2] * quad[5] - quad[4] * quad[3]) + (quad[4] * quad[7] - quad[6] * quad[5]) + (quad[6] * quad[1] - quad[0] * quad[7]);
+    assert.ok(area > 0);
+  }
+  assert.ok(geometry.bounds[0] <= 16 && geometry.bounds[2] >= 124);
+});
+
+test('smooth freehand geometry includes same-winding join circles; flat tips omit end circles', () => {
+  const round = buildStrokeGeometry([0, 0, 0.8, 80, 0, 0.8], { tool: 'pen', size: 10 });
+  assert.equal(round.kind, 'poly');
+  assert.ok(round.circles.length > 5);
+  assert.equal(typeof round.clockwise, 'boolean');
+  const flat = buildStrokeGeometry([0, 0, 0.8, 80, 0, 0.8], {
+    tool: 'pen',
+    size: 10,
+    brush: { tip: 'flat', minWidth: 0.32, maxWidth: 1, pressureCurve: 0.85, grain: 0, taperStart: 0, taperEnd: 0, blend: 'source-over' }
+  });
+  assert.equal(flat.circles.length, round.circles.length - 2);
 });
