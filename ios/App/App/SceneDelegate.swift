@@ -65,9 +65,15 @@ final class PencilForceObserver: UIGestureRecognizer, UIGestureRecognizerDelegat
         super.init(target: nil, action: nil)
         requiresExclusiveTouchType = false
         allowedTouchTypes = [
-            NSNumber(value: UITouch.TouchType.pencil.rawValue),
-            NSNumber(value: UITouch.TouchType.direct.rawValue)
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
         ]
+        // IMPORTANT: observe Pencil touches only. Including `.direct` here
+        // makes this recognizer join every finger gesture inside the WKWebView,
+        // which intermittently interferes with scrolling in panel UIs (reported
+        // on iPad with the RGB panel, settings and brush editor). Fingers were
+        // never needed here: sendForce only reads `.pencil` touches, and
+        // `requiresExclusiveTouchType = false` already keeps finger navigation
+        // usable while the Pencil is down.
         delegate = self
         cancelsTouchesInView = false
         delaysTouchesBegan = false
