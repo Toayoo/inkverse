@@ -66,6 +66,7 @@ import {
   chooseEventPressure,
   penPressureOrNull,
   simulatedPressureTarget,
+  stepSimulatedPressure,
   usableNativeForce,
   usableTouchForce
 } from './pressure.js';
@@ -1041,7 +1042,7 @@ function drawPreview() {
 
 function updateBrushPressureTip() {
   dom.brushPressureTip.textContent = settings.pressure
-    ? '压感已开启：真实笔压优先；没有真实力度时按速度模拟粗细（慢→粗、快→细）并收锋。'
+    ? '压感已开启：真实笔压优先；没有真实力度时按速度模拟粗细（慢→粗、快→细），只有甩笔才收锋。'
     : '压感已关闭：新笔迹使用固定粗细，可在「设置」中重新开启。';
 }
 
@@ -1864,6 +1865,13 @@ function clearSelectionState() {
   if (dom.selectionMarquee) dom.selectionMarquee.classList.add('hidden');
   hideLassoPath();
   updateImageSelectionUI();
+}
+
+function cancelTransientSelectionDrags() {
+  if (imageDrag) endImageDrag(null, true);
+  if (cropDrag) endCropDrag(null, true);
+  if (lasso) endLasso(null, true);
+  if (marquee) endMarquee(null, true);
 }
 
 function setSelectionItems(items) {
@@ -3990,7 +3998,7 @@ function updatePressureSourceUI() {
     } else if (source === 'touch') {
       text = '压感来源：Touch 触控力度（已生效）';
     } else if (source === 'sim') {
-      text = '压感来源：速度模拟（未检测到真实笔压，慢→粗 / 快→细 + 收锋）';
+      text = '压感来源：速度模拟（未检测到真实笔压，慢→粗 / 快→细，甩笔自然收锋）';
     } else if (source === 'web') {
       text = nativePressureState.shell || touchPressureState.gotTouch
         ? '压感来源：Web 指针事件（原生 / Touch 力度未变化或不可用）'
@@ -4034,9 +4042,12 @@ function resetSimulatedPressure() {
 /**
  * Velocity-driven fallback for styluses that report a fixed force (the user's
  * third-party Apple-Pencil-style pen reports 0.12 everywhere). Slow strokes
- * stay thick, fast strokes thin out; built-in pen/pencil also carry a small
- * start/end taper. This is intentionally not passed through pressureStrength:
- * that gain is calibrated for normalized hardware force only.
+ * stay thick and fast strokes thin out. There is no fixed geometric taper: a
+ * slow start/stop keeps its natural thick end, while a fast flick makes the
+ * pressure fall off smoothly over several samples. Pressure moves are rate
+ * limited so a flick fades out gradually instead of ending in a tiny hook.
+ * This is intentionally not passed through pressureStrength: that gain is
+ * calibrated for normalized hardware force only.
  */
 function simulatedSpeedPressure(event, allowEnded = false) {
   if (!settings.simulatePressure || !event || event.pointerType !== 'pen') return null;
@@ -4068,7 +4079,7 @@ function simulatedSpeedPressure(event, allowEnded = false) {
   simulatedPressureState.lastT = now;
   const sensitivity = clamp(Number(settings.speedSensitivity) || 0.8, 0.1, 1);
   const target = simulatedPressureTarget(simulatedPressureState.speed, sensitivity);
-  simulatedPressureState.pressure += (target - simulatedPressureState.pressure) * 0.6;
+  simulatedPressureState.pressure = stepSimulatedPressure(simulatedPressureState.pressure, target, 0.14);
   return simulatedPressureState.pressure;
 }
 
@@ -4303,17 +4314,6 @@ function startDrawFromEvent(event) {
   resetSimulatedPressure();
   const pressure = pressureForEvent(event, { allowEnded: false });
   const brush = brushSnapshot(tool, spec);
-  if (event.pointerType === 'pen' && settings.pressure && nativePressureState.lastSource === 'sim') {
-    // Simulated pressure gets a small start/end taper so pen-like brushwork
-    // resembles the velocity + taper dynamics of apps like Procreate.
-    if (tool === 'pen') {
-      brush.taperStart = Math.max(Number(brush.taperStart) || 0, 0.14);
-      brush.taperEnd = Math.max(Number(brush.taperEnd) || 0, 0.2);
-    } else if (tool === 'pencil') {
-      brush.taperStart = Math.max(Number(brush.taperStart) || 0, 0.1);
-      brush.taperEnd = Math.max(Number(brush.taperEnd) || 0, 0.16);
-    }
-  }
   const stroke = {
     id: makeId('stroke'),
     tool,
@@ -5587,17 +5587,26 @@ function bindEvents() {
   window.addEventListener('pointermove', (event) => {
     if (cropDrag && event.pointerId === cropDrag.pointerId) {
       updateCropDrag(event);
-      event.preventDefault();
       return;
     }
     if (imageDrag && event.pointerId === imageDrag.pointerId) {
       updateImageDrag(event);
-      event.preventDefault();
     }
-  }, { passive: false });
+  }, { passive: true });
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
-    window.addEventListener(type, onTouchForceEvent, { passive: true, capture: true });
+    // Keep force sampling scoped to the drawing surface. Global touch listeners
+    // are unnecessary and can interfere with native scrolling in WKWebView.
+    dom.canvas.addEventListener(type, onTouchForceEvent, { passive: true });
   }
+  // A missed pointerup (interrupted Pencil stroke, gesture cancellation, app
+  // switch, ...) must never leave an image/crop drag or lasso active. If the
+  // next touch lands on any panel or toolbar, cancel transient selection state
+  // before the UI starts scrolling.
+  window.addEventListener('pointerdown', (event) => {
+    if (!(event.target instanceof Element)) return;
+    const uiHit = event.target.closest('#topbar, #inspector, #quickPanel, #selectionToolbar, .modal-backdrop, .library-overlay, .export-overlay, .brush-editor-scroll, .note-card');
+    if (uiHit) cancelTransientSelectionDrags();
+  }, { passive: true, capture: true });
   window.addEventListener('pointerup', (event) => onWindowPointerEnd(event, false));
   window.addEventListener('pointercancel', (event) => onWindowPointerEnd(event, true));
   window.addEventListener('keydown', onKeyDown);
@@ -5606,13 +5615,17 @@ function bindEvents() {
     spaceDown = false;
     hideCursorRing();
     if (fillDrag) endFillDrag(false);
+    cancelTransientSelectionDrags();
   });
 
   for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
     document.addEventListener(type, (event) => event.preventDefault(), { passive: false });
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushAll();
+    if (document.visibilityState === 'hidden') {
+      cancelTransientSelectionDrags();
+      flushAll();
+    }
   });
   window.addEventListener('pagehide', flushAll);
 

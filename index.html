@@ -280,7 +280,7 @@
               <div class="setting-row">
                 <div>
                   <strong>模拟压感（速度 + 收锋）</strong>
-                  <small>笔没有上报变化的力度时，根据运笔速度模拟粗细：慢→粗、快→细，并配合入笔/出笔收锋；检测到真实笔压时自动优先用真实力度。</small>
+                  <small>笔没有上报变化的力度时，根据运笔速度模拟粗细：慢→粗、快→细；只有快速甩笔的起笔/收笔才自然收尖（慢起慢停保持原粗细）。检测到真实笔压时自动优先用真实力度。</small>
                 </div>
                 <button id="switchSimulatePressure" class="switch" type="button" role="switch" aria-checked="true" aria-label="模拟压感"><span></span></button>
               </div>
@@ -349,7 +349,7 @@
               <p>笔记只保存在这个浏览器里，不会上传到任何服务器。清理 Safari 网站数据会删除笔记，请定期用「设置 → 导出与备份」保存文件。</p>
             </div>
             <button id="btnClearAll" class="btn danger wide" type="button">清除全部数据</button>
-            <p class="version">墨界 Inkverse v2.4.0 · MIT 开源</p>
+            <p class="version">墨界 Inkverse v2.5.0 · MIT 开源</p>
           </section>
         </div>
       </aside>

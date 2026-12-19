@@ -59,6 +59,19 @@ export function simulatedPressureTarget(speed, sensitivity = 0.8) {
 }
 
 /**
+ * Move simulated pressure toward its velocity target by at most maxStep per
+ * sample. This keeps flick-out tips from collapsing abruptly and lets them
+ * fade over several samples instead.
+ */
+export function stepSimulatedPressure(current, target, maxStep = 0.14) {
+  const c = Number.isFinite(Number(current)) ? Math.max(0.18, Math.min(1, Number(current))) : 0.82;
+  const t = Number.isFinite(Number(target)) ? Math.max(0.18, Math.min(1, Number(target))) : c;
+  const stepRaw = Number(maxStep);
+  const step = Number.isFinite(stepRaw) ? Math.max(0.01, stepRaw) : 0.14;
+  return c + Math.max(-step, Math.min(step, t - c));
+}
+
+/**
  * Normalized Apple Pencil force forwarded by the native iOS shell. Native
  * events can arrive just before or just after the web PointerEvent; use the
  * most recent reading only while it is fresh. A finished reading is accepted

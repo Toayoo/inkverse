@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyPressureGain, chooseEventPressure, penPressureOrNull, simulatedPressureTarget, usableNativeForce, usableTouchForce } from '../src/pressure.js';
+import { applyPressureGain, chooseEventPressure, penPressureOrNull, simulatedPressureTarget, stepSimulatedPressure, usableNativeForce, usableTouchForce } from '../src/pressure.js';
 
 test('coalesced pen samples with zero pressure inherit the dispatched pressure', () => {
   const main = { pointerType: 'pen', pressure: 0.82 };
@@ -73,4 +73,19 @@ test('simulated velocity pressure is thick when slow and thin when fast', () => 
   assert.equal(simulatedPressureTarget(0, 0.8), 1);
   assert.ok(Math.abs(simulatedPressureTarget(99, 0.8) - (1 - 0.82 * 0.8)) < 1e-9, 'clamped at the fast end');
   assert.ok(Math.abs(simulatedPressureTarget(99, 1) - 0.18) < 1e-9, 'full sensitivity reaches the 0.18 floor');
+});
+
+test('simulated pressure steps gradually toward a flick target', () => {
+  const step1 = stepSimulatedPressure(0.9, 0.3, 0.14);
+  assert.ok(Math.abs(step1 - 0.76) < 1e-9, 'a fast flick should not collapse pressure in one sample');
+  let p = 0.9;
+  const samples = [];
+  for (let i = 0; i < 5; i++) {
+    p = stepSimulatedPressure(p, 0.3, 0.14);
+    samples.push(p);
+  }
+  assert.ok(samples.every((value, i) => i === 0 || value < samples[i - 1]), 'pressure should fall smoothly over several samples');
+  assert.ok(samples.at(-1) < 0.55, 'sustained flick should thin out');
+  assert.ok(Math.abs(stepSimulatedPressure(0.8, 1, 0.14) - 0.94) < 1e-9, 'releasing a fast stroke gradually thickens');
+  assert.equal(stepSimulatedPressure(0.99, 1, 0.14), 1, 'never exceeds the pressure ceiling');
 });

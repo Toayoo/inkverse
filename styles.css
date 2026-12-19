@@ -521,6 +521,7 @@ input[type="color"] {
   min-height: 0;
   padding: 4px 14px 18px;
   overflow-y: auto;
+  touch-action: pan-y;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
@@ -780,6 +781,7 @@ input[type="range"]::-moz-range-thumb {
 .layer-list {
   display: flex;
   flex-direction: column;
+  touch-action: pan-y;
   gap: 6px;
   max-height: 300px;
   margin: 6px 0 10px;
@@ -1338,6 +1340,7 @@ input[type="range"]::-moz-range-thumb {
 .library-grid {
   display: grid;
   flex: 1;
+  touch-action: pan-y;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 18px;
   align-content: start;
@@ -1967,6 +1970,7 @@ input[type="range"]::-moz-range-thumb {
   padding: 4px;
   overflow-x: auto;
   overflow-y: hidden;
+  touch-action: pan-x;
   border: 1px solid var(--line);
   border-radius: 16px;
   background: rgba(255, 255, 255, 0.055);
@@ -2724,6 +2728,7 @@ input[type="range"]::-moz-range-thumb {
   min-height: 0;
   padding-right: 2px;
   overflow-y: auto;
+  touch-action: pan-y;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
